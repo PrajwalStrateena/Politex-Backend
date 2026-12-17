@@ -37,12 +37,40 @@ class Settings(BaseSettings):
     llm_fallback_model: str = 'openai/gpt-oss-120b'
     llm_fallback_api_key: str = ''
 
+    # SQL Server (db/politex_schema_and_seed.sql). Windows login unless db_user is set.
+    db_server: str = 'localhost'
+    db_name: str = 'Politex'
+    db_driver: str = 'ODBC Driver 18 for SQL Server'
+    db_user: str = ''
+    db_password: str = ''
+    db_trust_server_certificate: bool = True
+
+    # Sign-in. Set COOKIE_SECURE=true once the app is served over HTTPS.
+    session_hours: int = 12
+    session_idle_minutes: int = 120
+    login_max_failures: int = 5
+    login_lockout_minutes: int = 15
+    cookie_secure: bool = False
+
+    # Complaint attachments (photos, PDFs) are stored on disk, outside the database
+    attachments_dir: str = 'storage/attachments'
+    max_attachment_mb: int = 10
+
     llm_timeout_seconds: float = 60
     llm_max_tokens: int = 2048
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(',') if origin.strip()]
+
+    @property
+    def db_connection_string(self) -> str:
+        auth = f'UID={self.db_user};PWD={self.db_password}' if self.db_user else 'Trusted_Connection=yes'
+        trust = 'yes' if self.db_trust_server_certificate else 'no'
+        return (
+            f'DRIVER={{{self.db_driver}}};SERVER={self.db_server};DATABASE={self.db_name};'
+            f'{auth};TrustServerCertificate={trust};Encrypt=yes'
+        )
 
     @property
     def providers(self) -> list[LLMProvider]:

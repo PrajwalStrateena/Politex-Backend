@@ -1,8 +1,13 @@
 # Politex-Backend
 
-FastAPI backend for POLITEX. It currently serves the **AI assistant** used by the MLA office:
-questions about schemes and procedures, political issue analysis and narrative / message drafting,
-in Marathi, Hindi or English.
+FastAPI backend for POLITEX. It serves:
+
+- **Constituency and election data** for 217 – Sangamner from the SQL Server database (`db/`)
+- **Grievance tracking**: register complaints by ward, status workflow, SLA due dates, timeline, attachments
+- **Masters** (geography, offices, categories, priorities, users, roles, cadre…): read, add, edit, import
+- **Dashboard** complaint summary
+- The **AI assistant** used by the MLA office (schemes and procedures, issue analysis, message drafting,
+  in Marathi, Hindi or English)
 
 ## Getting started
 
@@ -10,13 +15,61 @@ in Marathi, Hindi or English.
 python -m venv .venv
 .venv\Scripts\activate            # Windows  (source .venv/bin/activate on macOS/Linux)
 pip install -r requirements.txt
-copy .env.example .env            # then add at least one API key
+copy .env.example .env            # then add at least one API key; DB_* defaults to local SQL Server
 uvicorn app.main:app --reload --port 8080
 ```
 
 - API docs: http://localhost:8080/api/docs
 - The frontend (`ems-frontend`, `npm run dev`) proxies `/api` to port 8080, so open the app at
-  http://localhost:3000 and go to **AI Assistant**.
+  http://localhost:3000 and sign in.
+
+## Sign-in and accounts
+
+Every API call except `/api/health` and `/api/auth/login` needs a signed-in user.
+
+Create the first administrator from the command line. It prints a one-time password; the person
+must choose their own at first sign-in:
+
+```bash
+.venv\Scripts\python -m app.cli create-user --code ADMIN --name "System administrator" --email admin@office.in --role ADMIN
+.venv\Scripts\python -m app.cli reset-password --code ADMIN      # forgotten password
+.venv\Scripts\python -m app.cli list-users
+```
+
+After that, administrators add staff under **Masters → Users** and give each a one-time password from
+the row menu (**Set one-time password**). Field coordinators can be limited to an area (**Area** field):
+they then see only complaints in that place and the villages under it.
+
+| Role | Can |
+| --- | --- |
+| System administrator, MLA, PA | everything, including staff accounts and full citizen numbers |
+| Office coordinator | register, forward, resolve and close complaints; see full citizen numbers |
+| Data entry operator | register, forward and follow up complaints |
+| Field coordinator | view complaints in their area; manage cadre |
+| Viewer | view complaints and dashboards |
+
+## Security
+
+- **Passwords** are hashed with scrypt; at least 10 characters, not the user's name or e-mail.
+  5 wrong passwords lock the account for 15 minutes; 30 failures from one computer block it for 15 minutes.
+- **Sessions** are random tokens in an httpOnly, SameSite=Strict cookie. Only a SHA-256 of the token is stored,
+  so a copy of the database cannot be used to sign in. A session ends after 12 hours, or 2 hours unused.
+  Changing a password, a password reset, a role change or deactivation signs the person out everywhere.
+- **Permissions** are checked by the API on every call (`app/core/auth.py`: `require(...)`); the screens only hide
+  buttons. Refused calls are written to `dbo.audit_log` as `DENIED`.
+- **Citizen numbers and addresses** are always masked in API responses. The full contact is only returned by
+  `GET /api/complaints/{ticket}/contact` to roles with `pii.reveal`, and every call is audited (`REVEAL`).
+  Searching by mobile number is only possible for those roles.
+- **Audit log** (`dbo.audit_log`): sign-ins, failed sign-ins, sign-outs, reveals, password changes and resets,
+  refused calls, and every change to master data.
+- **AI assistant**: mobile, Aadhaar and PAN numbers, e-mail addresses and the names of citizens with complaints
+  are removed from every message before it is sent to the provider (`app/services/redact.py`). It is a safety
+  net, not a guarantee. Use a paid tier or a local model (Ollama) before real complaints are entered.
+- **Browser hardening**: `X-Frame-Options: DENY`, `nosniff`, no caching of API responses, and writes from other
+  websites are refused (`BAD_ORIGIN`).
+- **HTTPS**: serve the app and API over HTTPS before real use (a reverse proxy such as IIS or nginx with the
+  office's certificate), then set `COOKIE_SECURE=true` in `.env`, which also turns on HSTS. Give SQL Server a
+  proper certificate and set `DB_TRUST_SERVER_CERTIFICATE=false`.
 
 ## Structure
 
@@ -26,6 +79,29 @@ app/
   core/config.py        settings from .env (constituency, LLM providers)
   api/routes/health.py  GET  /api/health
   api/routes/chat.py    GET  /api/chat/config, POST /api/chat, POST /api/chat/stream (SSE)
+  api/routes/constituency.py
+                        GET  /api/constituency, /api/elections?type=AC|PC, /api/elections/{id},
+                             /api/representatives?office=MLA|MP, /api/lok-sabha/segments
+  api/routes/dashboard.py
+                        GET  /api/dashboard/summary
+  api/routes/masters.py GET  /api/masters/{key} (page, pageSize, sort, search, filter.<field>),
+                             /api/masters/{key}/options, /api/masters/{key}/{id},
+                             /api/masters/geography/{id|root}/children, /{id}/path, /search?q=
+                        POST /api/masters/{key}, PUT /{id}, POST /{id}/activate|deactivate, DELETE /{id},
+                             POST /{key}/import, POST /geography/{id}/move
+  api/routes/complaints.py
+                        GET  /api/complaints (filters, paging), /meta, /{ticket}
+                        POST /api/complaints, PATCH /{ticket}, POST /{ticket}/status, /{ticket}/events,
+                             /{ticket}/attachments (multipart); GET /{ticket}/attachments/{id}
+  api/routes/imports.py Excel / CSV office registers: POST /api/imports (multipart upload),
+                             POST /{id}/preview (column mapping, defaults, per-row fixes), POST /{id}/commit;
+                             GET /api/imports (history), /{id}
+  services/cleaning.py  Marathi/Hindi text cleanup, mobile and date standardisation, place-name and
+                             category matching used by the import
+  core/db.py            SQL Server connection (pyodbc, ODBC Driver 18), transactions
+  core/errors.py        ApiProblem: errors returned as {message, code, details}
+storage/attachments/    complaint photos and PDFs (not in git; back it up with the database)
+db/                     Politex.bak, politex_schema_and_seed.sql, README.md
   schemas/chat.py       request / response models
   services/llm.py       OpenAI-compatible client with provider fallback and streaming
   services/prompts.py   system prompts per mode + ground rules
