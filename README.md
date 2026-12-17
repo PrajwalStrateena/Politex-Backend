@@ -83,7 +83,12 @@ app/
                         GET  /api/constituency, /api/elections?type=AC|PC, /api/elections/{id},
                              /api/representatives?office=MLA|MP, /api/lok-sabha/segments
   api/routes/dashboard.py
-                        GET  /api/dashboard/summary
+                        GET  /api/dashboard/summary (KPI counts), /api/dashboard/needs-action
+                             (both limited to the user's area; no citizen contact data)
+  api/routes/alerts.py  GET  /api/alerts (status, rule, from, to, paging), /api/alerts/rules
+                        PATCH /api/alerts/{id}/seen (audited, safe to repeat)
+  services/alert_job.py runs dbo.usp_run_alert_rules hourly in the API (APScheduler; SQL Server app lock so
+                             only one process runs it; ALERT_JOB_ENABLED / ALERT_JOB_MINUTES)
   api/routes/masters.py GET  /api/masters/{key} (page, pageSize, sort, search, filter.<field>),
                              /api/masters/{key}/options, /api/masters/{key}/{id},
                              /api/masters/geography/{id|root}/children, /{id}/path, /search?q=

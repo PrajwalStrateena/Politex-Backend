@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     attachments_dir: str = 'storage/attachments'
     max_attachment_mb: int = 10
 
+    # Hourly run of dbo.usp_run_alert_rules inside the API process (SQL Server Express has no SQL Agent)
+    alert_job_enabled: bool = True
+    alert_job_minutes: int = 60
+
     llm_timeout_seconds: float = 60
     llm_max_tokens: int = 2048
 

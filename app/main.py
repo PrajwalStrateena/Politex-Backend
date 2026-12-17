@@ -1,26 +1,36 @@
 """POLITEX backend. Run: uvicorn app.main:app --reload --port 8080"""
 
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import auth, chat, complaints, constituency, dashboard, health, imports, masters
+from app.api.routes import alerts, auth, chat, complaints, constituency, dashboard, health, imports, masters
 from app.core.auth import current_user
 from app.core.config import get_settings
 from app.core.db import DatabaseUnavailable
 from app.core.errors import ApiProblem
+from app.services import alert_job
 
 ERROR_CODES = {404: 'NOT_FOUND', 405: 'NOT_ALLOWED', 413: 'TOO_LARGE', 501: 'READ_ONLY', 503: 'UNAVAILABLE'}
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    alert_job.start()
+    yield
+    alert_job.stop()
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title='POLITEX API', version='0.1.0', docs_url='/api/docs', openapi_url='/api/openapi.json')
+    app = FastAPI(title='POLITEX API', version='0.1.0', docs_url='/api/docs', openapi_url='/api/openapi.json',
+                  lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -60,6 +70,7 @@ def create_app() -> FastAPI:
     app.include_router(masters.router, prefix='/api', dependencies=signed_in)
     app.include_router(complaints.router, prefix='/api', dependencies=signed_in)
     app.include_router(imports.router, prefix='/api', dependencies=signed_in)
+    app.include_router(alerts.router, prefix='/api', dependencies=signed_in)
 
     # The frontend's apiClient reads {message, code}; the chat client reads {detail}
     @app.exception_handler(HTTPException)

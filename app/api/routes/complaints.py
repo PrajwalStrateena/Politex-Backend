@@ -48,6 +48,9 @@ CONSENT_OPTIONS = [
 NOTE_TYPES = Literal['NOTE', 'FOLLOW_UP', 'CALL']
 ALLOWED_FILES = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf'}
 DUPLICATE_WINDOW_DAYS = 30
+# "Resolved" for counts and filters: Resolved or Closed, dated by when it was resolved (or closed)
+RESOLVED_STATUSES = "('RESOLVED', 'CLOSED')"
+RESOLVED_ON = 'COALESCE(resolved_at, closed_at)'
 
 
 def _utc(value: datetime | None) -> datetime:
@@ -233,8 +236,11 @@ _LIST_COLUMNS = """
 @router.get('')
 def list_complaints(request: Request, page: int = 0, pageSize: int = 25, sort: str = '-receivedAt',
                     search: str | None = None, overdue: bool | None = None, open: bool | None = None,
-                    to: str | None = None, user: CurrentUser = Depends(require('grievances.view'))) -> dict:
-    """`from` and `to` are dates (YYYY-MM-DD) in India time; `from` is read from the query string directly."""
+                    to: str | None = None, resolvedFrom: str | None = None, resolvedTo: str | None = None,
+                    user: CurrentUser = Depends(require('grievances.view'))) -> dict:
+    """`from` and `to` are dates (YYYY-MM-DD) in India time; `from` is read from the query string directly.
+    `resolvedFrom` / `resolvedTo` keep only Resolved or Closed complaints resolved in that range (the
+    dashboard's "Resolved this week" uses the same rule, so its number equals the rows listed)."""
     where, params = ['1 = 1'], []
     if user.geo_scope:
         where.append('geo_code IN (SELECT code FROM dbo.fn_geo_descendants(?))')
@@ -265,6 +271,14 @@ def list_complaints(request: Request, page: int = 0, pageSize: int = 25, sort: s
     if to:
         where.append('received_at < ?')
         params.append(_utc(datetime.fromisoformat(to) + timedelta(days=1)))
+    if resolvedFrom or resolvedTo:
+        where.append(f"status_code IN {RESOLVED_STATUSES}")
+    if resolvedFrom:
+        where.append(f'{RESOLVED_ON} >= ?')
+        params.append(_utc(datetime.fromisoformat(resolvedFrom)))
+    if resolvedTo:
+        where.append(f'{RESOLVED_ON} < ?')
+        params.append(_utc(datetime.fromisoformat(resolvedTo) + timedelta(days=1)))
 
     field = sort.lstrip('-')
     column = _SORTS.get(field)
