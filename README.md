@@ -101,6 +101,13 @@ app/
                              (the last three take from/to India dates, default 30 days, max 366;
                              all limited to the user's area; no citizen contact data). Every one takes
                              `ward` (a ward code) for the dashboard ward filter
+  api/routes/work_done.py
+                        GET  /api/work-done (page, search, type, consent, from/to), /meta; POST, PUT /{id},
+                             DELETE /{id}: help given to people (jobs, schemes…). Mobiles encrypted; the full
+                             number only with pii.reveal (each page audited). Needs migrations 009 to 011
+  api/routes/super_data.py
+                        GET  /api/super-data: Super Data, one contact list of resolved complaints and work done
+                             (dbo.vw_super_data). Full numbers with pii.reveal (each page audited). Needs 009 to 011
   api/routes/alerts.py  GET  /api/alerts (status, rule, ward, from, to, paging), /api/alerts/rules
                         PATCH /api/alerts/{id}/seen (audited, safe to repeat)
   services/alert_job.py runs dbo.usp_run_alert_rules hourly in the API (APScheduler; SQL Server app lock so

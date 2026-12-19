@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes import (alerts, audit, auth, chat, complaints, constituency, dashboard, health, imports,
-                            masters, privacy, reference)
+                            masters, privacy, reference, super_data, work_done)
 from app.core.auth import current_user
 from app.core.config import get_settings
 from app.core.db import DatabaseUnavailable
@@ -76,6 +76,8 @@ def create_app() -> FastAPI:
     app.include_router(alerts.router, prefix='/api', dependencies=signed_in)
     app.include_router(audit.router, prefix='/api', dependencies=signed_in)
     app.include_router(privacy.router, prefix='/api', dependencies=signed_in)
+    app.include_router(work_done.router, prefix='/api', dependencies=signed_in)
+    app.include_router(super_data.router, prefix='/api', dependencies=signed_in)
 
     # The frontend's apiClient reads {message, code}; the chat client reads {detail}
     @app.exception_handler(HTTPException)
