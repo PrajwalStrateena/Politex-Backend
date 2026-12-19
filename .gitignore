@@ -10,6 +10,12 @@ __pycache__/
 # Complaint attachments (citizen files)
 storage/
 
+# Encryption key for citizen contact details (back it up apart from the database)
+secrets/
+
 # Database backups
 db/*.bak
 *.bak
+
+# Backup script log
+db/ops/backup.log

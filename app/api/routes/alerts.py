@@ -1,7 +1,7 @@
 """
 Alerts raised by dbo.usp_run_alert_rules (hourly, see app/services/alert_job.py).
 
-GET   /api/alerts               list: status (unseen | seen | resolved | open | all), rule, from, to, paging
+GET   /api/alerts               list: status (unseen | seen | resolved | open | all), rule, ward, from, to, paging
 GET   /api/alerts/rules         the rules, for the filter
 PATCH /api/alerts/{id}/seen     mark seen (who and when), audited; calling it again changes nothing
 
@@ -52,16 +52,22 @@ LEFT JOIN dbo.app_user u            ON u.code = a.acknowledged_by
 """
 
 
-def scope_clause(user: CurrentUser) -> tuple[str, list]:
-    """Alerts in the user's area (nothing extra for constituency-wide users)."""
-    if not user.geo_scope:
-        return '', []
+def _in_place(code: str) -> tuple[str, list]:
     return (' AND (a.geo_code IN (SELECT code FROM dbo.fn_geo_descendants(?))'
-            ' OR c.geo_code IN (SELECT code FROM dbo.fn_geo_descendants(?)))', [user.geo_scope, user.geo_scope])
+            ' OR c.geo_code IN (SELECT code FROM dbo.fn_geo_descendants(?)))', [code, code])
 
 
-def count_alerts(user: CurrentUser, status: AlertStatus) -> int:
-    scope, params = scope_clause(user)
+def scope_clause(user: CurrentUser, ward: str | None = None) -> tuple[str, list]:
+    """Alerts in the user's area (nothing extra for constituency-wide users), and in `ward` when given."""
+    clause, params = _in_place(user.geo_scope) if user.geo_scope else ('', [])
+    if ward:
+        more, more_params = _in_place(ward)
+        clause, params = clause + more, params + more_params
+    return clause, params
+
+
+def count_alerts(user: CurrentUser, status: AlertStatus, ward: str | None = None) -> int:
+    scope, params = scope_clause(user, ward)
     return query_one(f'SELECT COUNT(*) AS n {_FROM} WHERE {_STATUS[status]}{scope}', *params)['n']
 
 
@@ -75,6 +81,7 @@ def _one(alert_id: int, user: CurrentUser) -> dict:
 
 @router.get('')
 def list_alerts(request: Request, status: AlertStatus = 'open', rule: str | None = None, to: str | None = None,
+                ward: str | None = None,
                 page: int = 0, pageSize: int = 25,
                 user: CurrentUser = Depends(require('grievances.view'))) -> dict:
     """Newest first. `from` / `to` are India dates (YYYY-MM-DD) on when the alert was raised."""
@@ -91,7 +98,7 @@ def list_alerts(request: Request, status: AlertStatus = 'open', rule: str | None
             params.append(_utc(datetime.fromisoformat(to) + timedelta(days=1)))
     except ValueError:
         raise invalid('Dates must be YYYY-MM-DD')
-    scope, scope_params = scope_clause(user)
+    scope, scope_params = scope_clause(user, ward)
     clause = ' AND '.join(where) + scope
     page, pageSize = max(page, 0), min(max(pageSize, 1), 100)
     total = query_one(f'SELECT COUNT(*) AS n {_FROM} WHERE {clause}', *params, *scope_params)['n']

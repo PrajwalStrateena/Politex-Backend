@@ -35,6 +35,8 @@ from app.core.auth import CurrentUser, audit, current_user, require
 from app.core.config import get_settings
 from app.core.db import query, query_one, rows_of, sql_error_number, transaction
 from app.core.errors import ApiProblem, invalid, not_found
+from app.services import pii
+from app.services.language import detect_language
 
 router = APIRouter(prefix='/complaints', tags=['complaints'])
 
@@ -145,6 +147,12 @@ def _mask_mobile(mobile: str | None) -> str | None:
     return None if not mobile else '******' + mobile[-4:]
 
 
+def pii_mobile(raw: str | None) -> str | None:
+    """A 10-digit mobile from free text (+91, spaces, Marathi digits), or None; no database call."""
+    from app.services.cleaning import clean_mobile
+    return clean_mobile(raw)
+
+
 def _clean_mobile(raw: str | None) -> str | None:
     raw = _blank(raw)
     if raw is None:
@@ -227,7 +235,7 @@ _LIST_COLUMNS = """
   category_code AS category, category_name AS categoryName, department_code AS department,
   department_name AS departmentName, geo_code AS geo, place_name AS placeName, place_name_mr AS placeNameMr,
   ward_code AS ward, ward_name AS wardName, source_channel AS source, citizen_name AS citizenName,
-  CASE WHEN citizen_mobile IS NULL THEN NULL ELSE '******' + RIGHT(citizen_mobile, 4) END AS citizenMobileMasked,
+  CASE WHEN citizen_mobile_last4 IS NULL THEN NULL ELSE '******' + citizen_mobile_last4 END AS citizenMobileMasked,
   LEFT(description, 160) AS summary, assigned_user AS assignedUser, assigned_user_name AS assignedUserName,
   assigned_cadre AS assignedCadre, assigned_cadre_name AS assignedCadreName, updated_at AS updatedAt
 """
@@ -254,11 +262,19 @@ def list_complaints(request: Request, page: int = 0, pageSize: int = 25, sort: s
             params.append(value)
     if search and search.strip():
         needle = f'%{search.strip()}%'
-        # Searching by mobile number would reveal it, so only roles that may see numbers can
-        mobile = 'OR citizen_mobile LIKE ? ' if user.can('pii.reveal') else ''
+        # Searching by mobile number would reveal it, so only roles that may see numbers can. Numbers are
+        # encrypted: a full number is found through its hash, 4 digits through the last 4 (no partial match)
+        mobile, mobile_param = '', None
+        if user.can('pii.reveal'):
+            digits = re.sub(r'\D', '', search.translate(str.maketrans('०१२३४५६७८९', '0123456789')))
+            full = pii_mobile(search)
+            if full:
+                mobile, mobile_param = 'OR citizen_mobile_hash = ? ', pii.mobile_hash(full)
+            elif len(digits) == 4:
+                mobile, mobile_param = 'OR citizen_mobile_last4 = ? ', digits
         where.append(f'(ticket_no LIKE ? OR citizen_name LIKE ? {mobile}OR description LIKE ? '
                      'OR place_name LIKE ? OR place_name_mr LIKE ?)')
-        params += [needle] * (6 if mobile else 5)
+        params += [needle, needle] + ([mobile_param] if mobile else []) + [needle] * 3
     if overdue:
         where.append('is_overdue = 1')
     if open is not None:
@@ -317,7 +333,7 @@ def _detail(ticket: str) -> dict:
     if row is None:
         raise not_found(f'Complaint {ticket} not found')
     row['hasContact'] = bool(row['citizenMobile'] or row['citizenAddress'])
-    row['citizenMobile'] = _mask_mobile(row['citizenMobile'])
+    row['citizenMobile'] = row['citizenMobileMasked']
     row['citizenAddress'] = None
     row['timeline'] = query(
         """SELECT e.event_id AS id, e.event_type AS type, e.from_status AS fromStatus, e.to_status AS toStatus,
@@ -357,17 +373,20 @@ def get_contact(ticket: str, request: Request, user: CurrentUser = Depends(requi
     row = query_one('SELECT citizen_name AS name, citizen_mobile AS mobile, citizen_address AS address '
                     'FROM dbo.complaint WHERE complaint_id = ?', complaint_id)
     audit('REVEAL', 'complaint', ticket, user.code, request, 'citizen mobile and address')
-    return row
+    return {**row, 'mobile': pii.decrypt(row['mobile']), 'address': pii.decrypt(row['address'])}
 
 
 # ------------------------------------------------------------------ create
 
 @router.post('', status_code=201)
-def create_complaint(body: ComplaintIn, user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
+def create_complaint(body: ComplaintIn, request: Request,
+                     user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
     data = body.model_dump()
     for key in ('departmentId', 'priorityId', 'locationText', 'languageCode', 'citizenName', 'citizenAddress',
                 'assignedUser', 'assignedCadre', 'deptReferenceNo'):
         data[key] = _blank(data[key])
+    # Not picked on the form: tag MR / HI / EN from the text (Marathi typed in English letters counts as MR)
+    data['languageCode'] = data['languageCode'] or detect_language(data['description']).code
     _check_refs(data)
     if not _in_scope(user, data['geoId']):
         raise ApiProblem(403, 'FORBIDDEN', 'This village or ward is outside your area.')
@@ -392,9 +411,9 @@ def create_complaint(body: ComplaintIn, user: CurrentUser = Depends(require('gri
         dup = query_one(
             """SELECT TOP 1 c.ticket_no AS ticketNo, c.received_at AS receivedAt
                FROM dbo.complaint c JOIN dbo.complaint_status s ON s.code = c.status_code AND s.is_open = 1
-               WHERE c.citizen_mobile = ? AND c.category_code = ? AND c.received_at >= DATEADD(DAY, ?, ?)
+               WHERE c.citizen_mobile_hash = ? AND c.category_code = ? AND c.received_at >= DATEADD(DAY, ?, ?)
                ORDER BY c.received_at DESC""",
-            mobile, data['categoryId'], -DUPLICATE_WINDOW_DAYS, received,
+            pii.mobile_hash(mobile), data['categoryId'], -DUPLICATE_WINDOW_DAYS, received,
         )
         if dup:
             raise ApiProblem(409, 'DUPLICATE',
@@ -402,22 +421,25 @@ def create_complaint(body: ComplaintIn, user: CurrentUser = Depends(require('gri
                              'Add a note to it, or save anyway as a new complaint.', dup)
 
     notice = query_one("SELECT setting_value AS v FROM dbo.app_setting WHERE setting_key = 'privacy_notice_version'")
+    clean = query_one('SELECT dbo.fn_clean_indic_text(?) AS t', data['description'])['t']
+    sealed_mobile, mobile_hash, last4 = pii.mobile_columns(mobile)
     with transaction() as cur:
         cur.execute(
             """SET NOCOUNT ON;
                INSERT INTO dbo.complaint (category_code, department_code, priority_code, geo_code, location_text,
-                 source_channel, language_code, citizen_name, citizen_mobile, citizen_address, description,
-                 received_at, assigned_user, assigned_cadre, dept_reference_no, consent_basis, consent_at,
-                 notice_version, dedupe_hash, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       CASE WHEN ? IS NULL THEN NULL ELSE SYSUTCDATETIME() END, ?,
-                       HASHBYTES('SHA2_256', CONCAT(?, '|', ?, '|', dbo.fn_clean_indic_text(?))), ?);
+                 source_channel, language_code, citizen_name, citizen_mobile, citizen_mobile_hash,
+                 citizen_mobile_last4, citizen_address, description, received_at, assigned_user, assigned_cadre,
+                 dept_reference_no, consent_basis, consent_at, notice_version, dedupe_hash, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       CASE WHEN ? IS NULL THEN NULL ELSE SYSUTCDATETIME() END, ?, ?, ?);
                SELECT ticket_no AS ticketNo, complaint_id AS id FROM dbo.complaint
                WHERE complaint_id = SCOPE_IDENTITY();""",
             data['categoryId'], department, priority, data['geoId'], data['locationText'], data['sourceChannel'],
-            data['languageCode'], data['citizenName'], mobile, data['citizenAddress'], data['description'],
+            data['languageCode'], data['citizenName'], sealed_mobile, mobile_hash, last4,
+            pii.encrypt(data['citizenAddress']), data['description'],
             received, data['assignedUser'], data['assignedCadre'], data['deptReferenceNo'], data['consentBasis'],
-            data['consentBasis'], notice['v'] if notice and data['consentBasis'] else None, mobile or '', data['categoryId'], data['description'], user.code,
+            data['consentBasis'], notice['v'] if notice and data['consentBasis'] else None,
+            pii.dedupe_hash(mobile, data['categoryId'], clean), user.code,
         )
         while cur.description is None:
             cur.nextset()
@@ -427,6 +449,8 @@ def create_complaint(body: ComplaintIn, user: CurrentUser = Depends(require('gri
                                            _display_name('cadre', data['assignedCadre'])) if n)
             cur.execute("INSERT INTO dbo.complaint_event (complaint_id, event_type, note, created_at, created_by) "
                         "VALUES (?, 'ASSIGNED', ?, ?, ?)", saved['id'], f'Assigned to {who}', received, user.code)
+        audit('INSERT', 'complaint', saved['ticketNo'], user.code, request, f'Registered ({data["sourceChannel"]})',
+              cur=cur)
     return _detail(saved['ticketNo'])
 
 
@@ -448,10 +472,13 @@ _LABELS = {
 
 
 @router.patch('/{ticket}')
-def update_complaint(ticket: str, body: ComplaintPatch,
+def update_complaint(ticket: str, body: ComplaintPatch, request: Request,
                      user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
     complaint_id = _complaint_id(ticket, user)
     current = query_one('SELECT * FROM dbo.complaint WHERE complaint_id = ?', complaint_id)
+    # Compare with the stored contact details as they read, not as encrypted
+    current['citizen_mobile'] = pii.decrypt(current['citizen_mobile'])
+    current['citizen_address'] = pii.decrypt(current['citizen_address'])
     changes = body.model_dump(exclude_unset=True)
     # The screen only ever sees the masked number: a masked value means "unchanged"
     if '*' in (changes.get('citizenMobile') or ''):
@@ -477,8 +504,16 @@ def update_complaint(ticket: str, body: ComplaintPatch,
     if not changed:
         return _detail(ticket)
 
-    sets = [f'{_PATCH_COLUMNS[k]} = ?' for k in changed] + ['updated_at = SYSUTCDATETIME()']
-    params = list(changed.values())
+    stored = dict(changed)
+    sets, params = [], []
+    if 'citizenMobile' in stored:
+        sealed, digest, last4 = pii.mobile_columns(stored.pop('citizenMobile'))
+        sets += ['citizen_mobile = ?', 'citizen_mobile_hash = ?', 'citizen_mobile_last4 = ?']
+        params += [sealed, digest, last4]
+    if 'citizenAddress' in stored:
+        stored['citizenAddress'] = pii.encrypt(stored['citizenAddress'])
+    sets += [f'{_PATCH_COLUMNS[k]} = ?' for k in stored] + ['updated_at = SYSUTCDATETIME()']
+    params += list(stored.values())
     if 'description' in changed:
         sets.append('description_clean = dbo.fn_clean_indic_text(?)')
         params.append(changed['description'])
@@ -500,6 +535,9 @@ def update_complaint(ticket: str, body: ComplaintPatch,
         if edited:
             cur.execute("INSERT INTO dbo.complaint_event (complaint_id, event_type, note, created_by) "
                         "VALUES (?, 'UPDATED', ?, ?)", complaint_id, 'Changed ' + ', '.join(edited), user.code)
+        # Which fields changed, never their values (the audit log must not become a copy of citizen data)
+        audit('UPDATE', 'complaint', ticket, user.code, request,
+              'Changed ' + ', '.join(_LABELS.get(k, k) for k in changed), cur=cur)
     return _detail(ticket)
 
 
@@ -525,6 +563,7 @@ def change_status(ticket: str, body: StatusChange, request: Request,
         with transaction() as cur:
             cur.execute('EXEC dbo.usp_complaint_change_status @complaint_id = ?, @to_status = ?, '
                         '@user_code = ?, @note = ?', complaint_id, body.toStatus, user.code, note)
+            audit('UPDATE', 'complaint', ticket, user.code, request, f'Status → {body.toStatus}', cur=cur)
     except pyodbc.Error as error:
         if sql_error_number(error) == 50002:
             current = query_one('SELECT s.name_en AS n FROM dbo.complaint c JOIN dbo.complaint_status s '
@@ -536,12 +575,14 @@ def change_status(ticket: str, body: StatusChange, request: Request,
 
 
 @router.post('/{ticket}/events', status_code=201)
-def add_event(ticket: str, body: EventIn, user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
+def add_event(ticket: str, body: EventIn, request: Request,
+              user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
     complaint_id = _complaint_id(ticket, user)
     with transaction() as cur:
         cur.execute('INSERT INTO dbo.complaint_event (complaint_id, event_type, note, created_by) VALUES (?, ?, ?, ?)',
                     complaint_id, body.type, body.note.strip(), user.code)
         cur.execute('UPDATE dbo.complaint SET updated_at = SYSUTCDATETIME() WHERE complaint_id = ?', complaint_id)
+        audit('INSERT', 'complaint_event', ticket, user.code, request, f'{body.type} added', cur=cur)
     return _detail(ticket)
 
 
@@ -554,7 +595,7 @@ def _storage() -> Path:
 
 
 @router.post('/{ticket}/attachments', status_code=201)
-async def upload_attachment(ticket: str, file: UploadFile = File(...),
+async def upload_attachment(ticket: str, request: Request, file: UploadFile = File(...),
                             user: CurrentUser = Depends(require('grievances.assign'))) -> dict:
     complaint_id = _complaint_id(ticket, user)
     extension = ALLOWED_FILES.get(file.content_type or '')
@@ -581,6 +622,8 @@ async def upload_attachment(ticket: str, file: UploadFile = File(...),
                         user.code)
             cur.execute("INSERT INTO dbo.complaint_event (complaint_id, event_type, note, created_by) "
                         "VALUES (?, 'ATTACHMENT', ?, ?)", complaint_id, f'Attached {name}', user.code)
+            audit('INSERT', 'complaint_attachment', ticket, user.code, request,
+                  f'{file.content_type}, {len(content):,} bytes', cur=cur)
             cur.execute('UPDATE dbo.complaint SET updated_at = SYSUTCDATETIME() WHERE complaint_id = ?', complaint_id)
     except Exception:
         stored.unlink(missing_ok=True)
@@ -589,7 +632,7 @@ async def upload_attachment(ticket: str, file: UploadFile = File(...),
 
 
 @router.get('/{ticket}/attachments/{attachment_id}')
-def download_attachment(ticket: str, attachment_id: int,
+def download_attachment(ticket: str, attachment_id: int, request: Request,
                         user: CurrentUser = Depends(require('grievances.view'))) -> FileResponse:
     complaint_id = _complaint_id(ticket, user)
     row = query_one("""SELECT file_name AS name, content_type AS type, storage_path AS path
@@ -601,4 +644,6 @@ def download_attachment(ticket: str, attachment_id: int,
     path = (root / row['path']).resolve()
     if root not in path.parents or not path.is_file():
         raise not_found('The attachment file is missing on the server')
+    # A citizen's letter or photo leaving the system
+    audit('EXPORT', 'complaint_attachment', ticket, user.code, request, f'Opened attachment {attachment_id}')
     return FileResponse(path, media_type=row['type'], filename=row['name'])

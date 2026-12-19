@@ -21,11 +21,6 @@ class Settings(BaseSettings):
     port: int = 8080
     cors_origins: str = 'http://localhost:3000'
 
-    constituency_name: str = '217 – Sangamner'
-    constituency_district: str = 'Ahilyanagar'
-    constituency_state: str = 'Maharashtra'
-    constituency_lok_sabha: str = 'Shirdi'
-    mla_name: str = ''
 
     llm_primary_name: str = 'Gemini'
     llm_primary_base_url: str = 'https://generativelanguage.googleapis.com/v1beta/openai'
@@ -59,6 +54,11 @@ class Settings(BaseSettings):
     # Hourly run of dbo.usp_run_alert_rules inside the API process (SQL Server Express has no SQL Agent)
     alert_job_enabled: bool = True
     alert_job_minutes: int = 60
+
+    # Key for citizen mobile numbers and addresses (base64, 32 bytes). Empty: read or create pii_key_file.
+    # Keep it apart from the database backups; without it the numbers cannot be read.
+    pii_key: str = ''
+    pii_key_file: str = 'secrets/pii.key'
 
     llm_timeout_seconds: float = 60
     llm_max_tokens: int = 2048

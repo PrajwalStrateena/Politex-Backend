@@ -77,7 +77,8 @@ def _geography() -> list[dict]:
     return _rows(
         """SELECT g.code, g.level_code AS level, g.parent_code AS parentId, p.name_en AS parentName,
                   g.name_en, g.name_hi, g.name_mr, g.lgd_code AS lgdCode, g.census_code AS censusCode,
-                  g.ec_code AS ecCode, g.voter_count AS voterCount, g.active, g.updated_at AS updatedAt,
+                  g.ec_code AS ecCode, g.voter_count AS voterCount, g.latitude, g.longitude,
+                  g.active, g.updated_at AS updatedAt,
                   (SELECT COUNT(*) FROM dbo.geo_node c WHERE c.parent_code = g.code) AS childCount,
                   (SELECT COUNT(*) FROM dbo.geo_node c WHERE c.parent_code = g.code)
                 + (SELECT COUNT(*) FROM dbo.complaint c WHERE c.geo_code = g.code)
@@ -209,6 +210,17 @@ def _complaint() -> list[dict]:
     )
 
 
+def _alert_rule() -> list[dict]:
+    """Alert thresholds the office tunes (dbo.usp_run_alert_rules reads them every hour)."""
+    return _rows(
+        """SELECT r.code, r.name_en AS name, r.rule_type AS ruleType, r.window_days AS windowDays,
+                  r.threshold_pct AS thresholdPct, r.min_count AS minCount, r.stale_days AS staleDays,
+                  r.severity, r.active, r.updated_at AS updatedAt,
+                  (SELECT COUNT(*) FROM dbo.alert a WHERE a.rule_code = r.code) AS usageCount
+           FROM dbo.alert_rule r""",
+    )
+
+
 LOADERS: dict[str, Callable[[], list[dict]]] = {
     'constituency': _constituency,
     'geography': _geography,
@@ -221,6 +233,7 @@ LOADERS: dict[str, Callable[[], list[dict]]] = {
     'user': _user,
     'cadre': _cadre,
     'complaint': _complaint,
+    'alertRule': _alert_rule,
 }
 
 
@@ -399,7 +412,8 @@ SPECS: dict[str, Spec] = {
         'officeAddress': 'office_address'}, local='name', ints=('acNumber',), create=False, delete=False),
     'geography': Spec('geo_node', {
         'level': 'level_code', 'parentId': 'parent_code', 'lgdCode': 'lgd_code', 'censusCode': 'census_code',
-        'ecCode': 'ec_code', 'voterCount': 'voter_count'}, local='name', required=('level',), ints=('voterCount',)),
+        'ecCode': 'ec_code', 'voterCount': 'voter_count', 'latitude': 'latitude', 'longitude': 'longitude'},
+        local='name', required=('level',), ints=('voterCount',)),
     'department': Spec('department', {'headName': 'head_name', 'phone': 'phone', 'email': 'email'}, local='name'),
     'priority': Spec('priority', {'level': 'level', 'slaHours': 'sla_hours'}, local='name',
                      required=('level', 'slaHours'), ints=('level', 'slaHours')),
@@ -412,6 +426,10 @@ SPECS: dict[str, Spec] = {
     'cadre': Spec('cadre', {'name': 'full_name', 'designation': 'designation', 'zpGroupId': 'zp_group',
                             'psGanId': 'ps_gan', 'gpId': 'gp', 'boothId': 'booth', 'mobile': 'mobile',
                             'joinedOn': 'joined_on'}, required=('name', 'designation')),
+    # The rule types are what the alert job knows how to run: thresholds are edited, rules are not added
+    'alertRule': Spec('alert_rule', {'name': 'name_en', 'windowDays': 'window_days', 'thresholdPct': 'threshold_pct',
+                                     'minCount': 'min_count', 'staleDays': 'stale_days', 'severity': 'severity'},
+                      ints=('windowDays', 'thresholdPct', 'minCount', 'staleDays'), create=False, delete=False),
 }
 
 
@@ -482,6 +500,50 @@ def _check_geo_parent(parent: str | None, code: str | None, level: str | None) -
         raise ApiProblem(422, 'INVALID_PARENT', f'A {level} cannot be placed under a {row[0]["level_code"]}')
 
 
+# Which thresholds each rule type uses, and their limits (the same as ck_alert_rule_numbers)
+_ALERT_FIELDS = {
+    'RISING_COUNT': ('window_days', 'threshold_pct', 'min_count'),
+    'SLA_BREACH': (),
+    'STALE_STATUS': ('stale_days',),
+}
+_ALERT_LIMITS = {'window_days': ('Days compared', 1, 90), 'threshold_pct': ('% rise', 1, 1000),
+                 'min_count': ('Minimum complaints', 1, 1000), 'stale_days': ('Days without an update', 1, 90)}
+_ALERT_API_NAMES = {'window_days': 'windowDays', 'threshold_pct': 'thresholdPct', 'min_count': 'minCount',
+                    'stale_days': 'staleDays'}
+
+
+def _check_alert_rule(code: str, values: dict) -> None:
+    rule_type = query('SELECT rule_type AS t FROM dbo.alert_rule WHERE code = ?', code)[0]['t']
+    wanted = _ALERT_FIELDS[rule_type]
+    for column, (label, lo, hi) in _ALERT_LIMITS.items():
+        if column not in values:
+            continue
+        if column not in wanted:
+            values.pop(column)  # e.g. a % rise on the SLA rule: not used, not stored
+            continue
+        if values[column] is None or not lo <= values[column] <= hi:
+            raise invalid(f'{label} must be between {lo} and {hi}',
+                          [{'field': _ALERT_API_NAMES[column], 'message': f'{lo} to {hi}'}])
+    if 'severity' in values and values['severity'] not in ('critical', 'warning', 'info'):
+        raise invalid('Severity must be critical, warning or info', [{'field': 'severity', 'message': 'Invalid'}])
+
+
+def _check_coordinates(values: dict) -> None:
+    """Latitude and longitude come together, as decimal degrees inside India (for the ward map)."""
+    for column, lo, hi in (('latitude', 6.0, 37.5), ('longitude', 68.0, 97.5)):
+        if values.get(column) is None:
+            continue
+        try:
+            values[column] = round(float(values[column]), 6)
+        except (TypeError, ValueError):
+            raise invalid(f'{column.capitalize()} must be a number like 19.5712', [{'field': column, 'message': 'Not a number'}])
+        if not lo <= values[column] <= hi:
+            raise invalid(f'{column.capitalize()} must be between {lo} and {hi} (India)',
+                          [{'field': column, 'message': 'Outside India'}])
+    if ('latitude' in values) != ('longitude' in values) or (values.get('latitude') is None) != (values.get('longitude') is None):
+        raise invalid('Enter both latitude and longitude, or neither', [{'field': 'latitude', 'message': 'Both needed'}])
+
+
 def _save(key: str, data: dict, record_id: str | None) -> str:
     """Insert (record_id None) or update one record; returns its code."""
     spec = _spec(key)
@@ -507,6 +569,10 @@ def _save(key: str, data: dict, record_id: str | None) -> str:
             raise invalid('The level of a place cannot be changed')
         if 'parentId' in data:
             _check_geo_parent(data.get('parentId'), code, level)
+    if key == 'alertRule':
+        _check_alert_rule(code, values)
+    if key == 'geography':
+        _check_coordinates(values)
 
     try:
         with transaction() as cur:

@@ -72,11 +72,15 @@ LANGUAGE_INSTRUCTIONS: dict[ReplyLanguage, str] = {
 
 
 def build_system_prompt(settings: Settings, mode: ChatMode, language: ReplyLanguage) -> str:
-    mla = f' The MLA is {settings.mla_name}.' if settings.mla_name else ''
+    # The constituency comes from the database (Masters > Constituency profile), not from code or .env
+    from app.api.routes.reference import constituency_profile
+    p = constituency_profile() or {}
+    mla = f' The MLA is {p["mlaName"]}.' if p.get('mlaName') else ''
+    seat = f'{p["acNumber"]} – {p["name"]}' if p.get('name') else 'this'
     context = (
-        f'You work for the MLA of the {settings.constituency_name} assembly constituency '
-        f'({settings.constituency_district} district, {settings.constituency_state}; '
-        f'{settings.constituency_lok_sabha} Lok Sabha seat).{mla} Rural areas are organised as '
+        f'You work for the MLA of the {seat} assembly constituency '
+        f'({p.get("district") or ""} district, {p.get("state") or ""}; '
+        f'{p.get("lokSabha") or ""} Lok Sabha seat).{mla} Rural areas are organised as '
         'ZP gat > PS gan > Gram Panchayat > Village; the town has a Municipal Council with prabhags.'
     )
     return '\n\n'.join(

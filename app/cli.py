@@ -4,6 +4,7 @@ Account administration from the command line (run on the server, from Politex-Ba
   .venv\\Scripts\\python -m app.cli create-user --code USR-001 --name "Full Name" --email name@office.in --role ADMIN
   .venv\\Scripts\\python -m app.cli reset-password --code USR-001
   .venv\\Scripts\\python -m app.cli list-users
+  .venv\\Scripts\\python -m app.cli encrypt-pii      (once, after migration 006)
 
 Each prints a one-time password. The person must choose their own password when they first sign in.
 Use this for the first administrator; after that, administrators manage accounts under Masters > Users.
@@ -68,11 +69,15 @@ def main() -> None:
     r = sub.add_parser('reset-password', help='new one-time password; signs the user out everywhere')
     r.add_argument('--code', required=True)
     sub.add_parser('list-users', help='list accounts')
+    sub.add_parser('encrypt-pii', help='encrypt citizen mobiles, addresses and register rows saved in plain text')
     args = parser.parse_args()
     if args.command == 'create-user':
         create_user(args.code, args.name, args.email, args.role, args.mobile)
     elif args.command == 'reset-password':
         reset_password(args.code)
+    elif args.command == 'encrypt-pii':
+        from app.services.privacy import encrypt_existing
+        print('Encrypted: {complaints} complaints, {registerRows} imported register rows'.format(**encrypt_existing()))
     else:
         list_users()
 

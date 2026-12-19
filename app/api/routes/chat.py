@@ -43,13 +43,19 @@ def _sse(event: dict) -> str:
     return f'data: {json.dumps(event, ensure_ascii=False)}\n\n'
 
 
+def _constituency_name() -> str:
+    from app.api.routes.reference import constituency_profile
+    p = constituency_profile()
+    return f'{p["acNumber"]} – {p["name"]}' if p else ''
+
+
 @router.get('/config', response_model=ChatConfig)
 def chat_config() -> ChatConfig:
     settings = get_settings()
     return ChatConfig(
         configured=bool(settings.providers),
         providers=[p.name for p in settings.providers],
-        constituency=settings.constituency_name,
+        constituency=_constituency_name(),
         modes=MODES,
     )
 

@@ -10,10 +10,12 @@ Import an office complaint register (Excel or CSV) in four steps:
 
 Nothing is saved as a complaint until step 3, and a batch can be previewed again (after fixing
 the mapping or picking places by hand) as often as needed.
+
+The file's rows hold citizen names, numbers and addresses, so raw_data and cleaned_data are stored encrypted
+(app/services/pii.py), like the contact details on dbo.complaint.
 """
 
 import csv
-import hashlib
 import io
 import json
 import re
@@ -27,7 +29,9 @@ from app.api.routes.complaints import DUPLICATE_WINDOW_DAYS, IST, _mask_mobile, 
 from app.core.auth import CurrentUser, audit, require
 from app.core.db import query, query_one, rows_of, transaction
 from app.core.errors import ApiProblem, invalid, not_found
-from app.services import cleaning
+from app.services import cleaning, pii
+from app.services.language import detect_language
+from app.services.legacy_fonts import font_kind, kruti_to_unicode, looks_like_krutidev
 
 router = APIRouter(prefix='/imports', tags=['imports'])
 
@@ -80,8 +84,8 @@ def _cell(value):
     return text or None
 
 
-def _read_rows(name: str, data: bytes) -> tuple[list[list], str, str | None]:
-    """All rows as lists of cells, the encoding, and a warning if any."""
+def _read_rows(name: str, data: bytes) -> tuple[list[list], str, str | None, list[list]]:
+    """All rows as lists of cells, the encoding, a warning if any, and each text cell's legacy font (Excel only)."""
     ext = Path(name).suffix.lower()
     if ext in ('.xlsx', '.xlsm'):
         from openpyxl import load_workbook
@@ -90,9 +94,13 @@ def _read_rows(name: str, data: bytes) -> tuple[list[list], str, str | None]:
         except Exception:
             raise invalid('This Excel file could not be opened. Save it again as .xlsx and retry.')
         sheet = book.active or book.worksheets[0]
-        rows = [[_cell(v) for v in row] for row in sheet.iter_rows(values_only=True)]
+        rows, fonts = [], []
+        for row in sheet.iter_rows():
+            rows.append([_cell(c.value) for c in row])
+            fonts.append([font_kind(getattr(getattr(c, 'font', None), 'name', None))
+                          if isinstance(c.value, str) else None for c in row])
         book.close()
-        return rows, 'xlsx', None
+        return rows, 'xlsx', None, fonts
     if ext == '.xls':
         raise invalid('Old .xls files are not supported. Open it in Excel and Save As .xlsx or "CSV UTF-8".')
     if ext not in ('.csv', '.txt'):
@@ -103,7 +111,38 @@ def _read_rows(name: str, data: bytes) -> tuple[list[list], str, str | None]:
     except csv.Error:
         dialect = csv.excel
     rows = [[_cell(v) for v in row] for row in csv.reader(io.StringIO(text), dialect)]
-    return rows, encoding, warning
+    return rows, encoding, warning, []
+
+
+def _legacy_columns(headers: list[str], table: list[tuple[int, dict]], rows: list[list],
+                    fonts: list[list]) -> dict[str, str]:
+    """heading -> 'krutidev' | 'shreelipi' for columns typed in a legacy font.
+
+    Excel: the font most of the column's text cells use. CSV (the font is lost): a guess from how the text reads.
+    """
+    found: dict[str, str] = {}
+    if fonts:
+        for i, h in enumerate(headers):
+            kinds = [fonts[line - 1][i] for line, _ in table
+                     if i < len(rows[line - 1]) and isinstance(rows[line - 1][i], str)]
+            legacy = [k for k in kinds if k]
+            if kinds and len(legacy) * 2 > len(kinds):
+                found[h] = max(set(legacy), key=legacy.count)
+        return found
+    for h in headers:
+        if looks_like_krutidev([values.get(h) for _, values in table[:200]]):
+            found[h] = 'krutidev'
+    return found
+
+
+def _converted_sample(headers: list[str], sample: list[dict]) -> dict[str, list[str]]:
+    """The sample values of each column with Latin text, as they read once converted from Kruti Dev."""
+    out: dict[str, list[str]] = {}
+    for h in headers:
+        values = [v for v in (r.get(h) for r in sample) if isinstance(v, str) and v and not DEVANAGARI.search(v)]
+        if values:
+            out[h] = [kruti_to_unicode(v) for v in values[:3]]
+    return out
 
 
 def _table(rows: list[list]) -> tuple[list[str], list[tuple[int, dict]]]:
@@ -147,18 +186,16 @@ def _batch(batch_id: int) -> dict:
     row['defaults'] = settings.get('defaults', {})
     row['headers'] = settings.get('headers', [])
     row['warning'] = settings.get('warning')
+    # Columns typed in a legacy font: what was found in the file, and which ones are converted from Kruti Dev
+    row['legacyFonts'] = settings.get('legacyFonts', {})
+    row['convert'] = settings.get('convert', [h for h, k in row['legacyFonts'].items() if k == 'krutidev'])
     return row
 
 
 def _sample(batch_id: int) -> list[dict]:
     rows = query('SELECT TOP (?) raw_data FROM dbo.import_row WHERE batch_id = ? ORDER BY line_no',
                  SAMPLE_ROWS, batch_id)
-    return [json.loads(r['raw_data']) for r in rows]
-
-
-def _dedupe_hash(mobile: str | None, category: str, text: str) -> bytes:
-    # Same as the database: HASHBYTES('SHA2_256', CONCAT(mobile, '|', category, '|', clean text)) on NVARCHAR
-    return hashlib.sha256(f'{mobile or ""}|{category}|{text}'.encode('utf-16-le')).digest()
+    return [pii.open_json(r['raw_data']) for r in rows]
 
 
 def _scope_codes(user: CurrentUser) -> set[str] | None:
@@ -176,27 +213,41 @@ async def upload(request: Request, file: UploadFile = File(...),
     if len(data) > MAX_BYTES:
         raise invalid('The file is larger than 5 MB. Split it and import the parts.')
     name = Path(file.filename or 'register.csv').name[:200]
-    rows, encoding, warning = _read_rows(name, data)
+    rows, encoding, warning, fonts = _read_rows(name, data)
     headers, table = _table(rows)
     mapping = cleaning.suggest_mapping(headers)
-    settings = {'headers': headers, 'mapping': mapping, 'defaults': {}, 'warning': warning}
+    legacy = _legacy_columns(headers, table, rows, fonts)
+    shree = [h for h, k in legacy.items() if k == 'shreelipi']
+    if shree:
+        note = (f'{", ".join(shree)} {"is" if len(shree) == 1 else "are"} typed in a Shree-Lipi font, which '
+                'Politex cannot convert yet. Convert the file to Unicode in Shree-Lipi and upload it again, '
+                'or the text is imported as it is.')
+        warning = f'{warning} {note}' if warning else note
+    settings = {'headers': headers, 'mapping': mapping, 'defaults': {}, 'warning': warning, 'legacyFonts': legacy}
     with transaction() as cur:
         cur.execute("""SET NOCOUNT ON;
                        INSERT INTO dbo.import_batch (file_name, file_type, source_channel, encoding, column_mapping,
                                                      uploaded_by, total_rows)
                        VALUES (?, ?, 'IMPORT', ?, ?, ?, ?);
                        SELECT CAST(SCOPE_IDENTITY() AS INT) AS id;""",
-                    name, 'xlsx' if encoding == 'xlsx' else 'csv', encoding,
+                    name, 'xlsx' if encoding == 'xlsx' else 'csv',
+                    'krutidev' if 'krutidev' in legacy.values() else encoding,
                     json.dumps(settings, ensure_ascii=False), user.code, len(table))
         while cur.description is None:
             cur.nextset()
         batch_id = rows_of(cur)[0]['id']
         cur.fast_executemany = True
         cur.executemany('INSERT INTO dbo.import_row (batch_id, line_no, raw_data) VALUES (?, ?, ?)',
-                        [(batch_id, line, json.dumps(values, ensure_ascii=False)) for line, values in table])
+                        [(batch_id, line, pii.seal_json(values)) for line, values in table])
         audit('IMPORT', 'import_batch', str(batch_id), user.code, request,
               f'Uploaded {name}: {len(table)} rows', cur=cur)
-    return {**_batch(batch_id), 'sample': _sample(batch_id), 'fields': FIELD_LABELS}
+    return _with_sample(batch_id)
+
+
+def _with_sample(batch_id: int) -> dict:
+    batch, sample = _batch(batch_id), _sample(batch_id)
+    return {**batch, 'sample': sample, 'sampleConverted': _converted_sample(batch['headers'], sample),
+            'fields': FIELD_LABELS}
 
 
 # ------------------------------------------------------------------ 2. preview
@@ -216,11 +267,23 @@ class PreviewIn(BaseModel):
     mapping: dict[str, str | None]
     defaults: Defaults = Defaults()
     fixes: dict[int, RowFix] = Field(default_factory=dict, description='By line number')
+    convert: list[str] | None = Field(default=None, description='Headings of columns typed in Kruti Dev, to '
+                                                               'convert; leave out to keep what was found')
 
 
 def _clean_row(raw: dict, mapping: dict, defaults: Defaults, fix: RowFix | None, ctx: dict) -> dict:
     """One row → cleaned values, status (ready / duplicate / problem / skipped), problems and notes."""
-    col = lambda field: raw.get(mapping.get(field) or '') if mapping.get(field) else None  # noqa: E731
+    converted = False
+
+    def col(field: str):
+        nonlocal converted
+        heading = mapping.get(field)
+        value = raw.get(heading) if heading else None
+        if heading in ctx['convert'] and isinstance(value, str) and not DEVANAGARI.search(value):
+            converted = True
+            return kruti_to_unicode(value)
+        return value
+
     problems: list[str] = []
     notes: list[str] = []
     out: dict = {'status': 'ready'}
@@ -236,7 +299,9 @@ def _clean_row(raw: dict, mapping: dict, defaults: Defaults, fix: RowFix | None,
     if len(description) < 10:
         problems.append('Complaint text is missing or too short')
     out['description'] = description
-    out['languageCode'] = 'MR' if DEVANAGARI.search(description) else 'EN'
+    language = detect_language(description)
+    out['languageCode'] = language.code
+    out['romanized'] = language.romanized
 
     # Date
     received, problem = cleaning.parse_date(col('receivedAt'), today=ctx['today'])
@@ -295,7 +360,7 @@ def _clean_row(raw: dict, mapping: dict, defaults: Defaults, fix: RowFix | None,
     # Duplicates: same row earlier in this file, or already in Politex
     if not problems:
         code = out['category']['code']
-        digest = _dedupe_hash(mobile, code, description)
+        digest = pii.dedupe_hash(mobile, code, description)
         key = digest.hex()
         if key in ctx['seen']:
             out['status'] = 'duplicate'
@@ -305,7 +370,7 @@ def _clean_row(raw: dict, mapping: dict, defaults: Defaults, fix: RowFix | None,
             out['duplicateOf'] = ctx['hashes'][digest]
         elif mobile and received:
             when = _utc(received)
-            for ticket, at in ctx['open'].get((mobile, code), []):
+            for ticket, at in ctx['open'].get((pii.mobile_hash(mobile), code), []):
                 if abs(when - at) <= timedelta(days=DUPLICATE_WINDOW_DAYS):
                     out['status'] = 'duplicate'
                     out['duplicateOf'] = ticket
@@ -313,6 +378,8 @@ def _clean_row(raw: dict, mapping: dict, defaults: Defaults, fix: RowFix | None,
         ctx['seen'].setdefault(key, ctx['line'])
     if problems:
         out['status'] = 'problem'
+    if converted:
+        notes.append('Converted from Kruti Dev to Unicode')
     out['problems'] = problems
     out['notes'] = notes
     return out
@@ -323,16 +390,17 @@ def _context(user: CurrentUser) -> dict:
     hashes = {r['h']: r['t'] for r in query('SELECT dedupe_hash AS h, ticket_no AS t FROM dbo.complaint '
                                            'WHERE dedupe_hash IS NOT NULL')}
     open_: dict[tuple, list] = {}
-    for r in query("""SELECT c.citizen_mobile AS m, c.category_code AS c, c.ticket_no AS t, c.received_at AS at
+    for r in query("""SELECT c.citizen_mobile_hash AS m, c.category_code AS c, c.ticket_no AS t, c.received_at AS at
                       FROM dbo.complaint c JOIN dbo.complaint_status s ON s.code = c.status_code AND s.is_open = 1
-                      WHERE c.citizen_mobile IS NOT NULL"""):
-        open_.setdefault((r['m'], r['c']), []).append((r['t'], r['at']))
+                      WHERE c.citizen_mobile_hash IS NOT NULL"""):
+        # query() returns UTC times as ISO text ending in Z; compare as naive UTC like _utc()
+        open_.setdefault((r['m'], r['c']), []).append((r['t'], datetime.fromisoformat(r['at'].rstrip('Z'))))
     return {
         'today': datetime.now(IST).date(),
         'geo': {r['code']: r['name_en'] for r in query('SELECT code, name_en FROM dbo.geo_node WHERE active = 1')},
         'categories': {r['code']: r for r in query(
             'SELECT code, name_en, default_department, default_priority FROM dbo.complaint_category WHERE active = 1')},
-        'scope': _scope_codes(user), 'hashes': hashes, 'open': open_, 'seen': {}, 'line': 0,
+        'scope': _scope_codes(user), 'hashes': hashes, 'open': open_, 'seen': {}, 'line': 0, 'convert': set(),
     }
 
 
@@ -365,6 +433,8 @@ def preview(batch_id: int, body: PreviewIn, user: CurrentUser = Depends(require(
         raise invalid('Choose the column that holds the complaint date.',
                       [{'field': 'receivedAt', 'message': 'Required'}])
     ctx = _context(user)
+    convert = batch['convert'] if body.convert is None else [h for h in body.convert if h in headers]
+    ctx['convert'] = set(convert)
     for code, what in ((body.defaults.geoId, ctx['geo']), (body.defaults.categoryId, ctx['categories'])):
         if code and code not in what:
             raise invalid(f'Unknown default "{code}"')
@@ -373,15 +443,15 @@ def preview(batch_id: int, body: PreviewIn, user: CurrentUser = Depends(require(
     results, updates = [], []
     status_of = {'ready': 'PENDING', 'duplicate': 'DUPLICATE', 'problem': 'FAILED', 'skipped': 'SKIPPED'}
     for r in rows:
-        raw = json.loads(r['raw_data'])
+        raw = pii.open_json(r['raw_data'])
         ctx['line'] = r['line_no']
         cleaned = _clean_row(raw, mapping, body.defaults, body.fixes.get(r['line_no']), ctx)
         results.append(_public_row(r['line_no'], raw, cleaned, user))
         message = '; '.join(cleaned['problems'])[:500] or None
-        updates.append((json.dumps(cleaned, ensure_ascii=False), status_of[cleaned['status']], message, r['row_id']))
+        updates.append((pii.seal_json(cleaned), status_of[cleaned['status']], message, r['row_id']))
 
     settings = {'headers': batch['headers'], 'mapping': mapping, 'defaults': body.defaults.model_dump(),
-                'warning': batch['warning']}
+                'warning': batch['warning'], 'legacyFonts': batch['legacyFonts'], 'convert': convert}
     counts = _summary(results)
     with transaction() as cur:
         cur.fast_executemany = True
@@ -417,23 +487,23 @@ def commit(batch_id: int, request: Request, body: CommitIn = CommitIn(),
     imported = []
     with transaction() as cur:
         for r in rows:
-            c = json.loads(r['cleaned_data'])
+            c = pii.open_json(r['cleaned_data'])
             if scope is not None and c['place']['code'] not in scope:
                 raise ApiProblem(403, 'FORBIDDEN', f'Line {r["line_no"]} is outside your area.')
             received = _utc(datetime.fromisoformat(c['receivedAt']))
             cat = c['category']
+            sealed, digest, last4 = pii.mobile_columns(c['citizenMobile'])
             cur.execute(
                 """SET NOCOUNT ON;
                    INSERT INTO dbo.complaint (category_code, department_code, priority_code, geo_code, location_text,
-                     source_channel, language_code, citizen_name, citizen_mobile, description, received_at,
-                     import_batch_id, dedupe_hash, created_by)
-                   VALUES (?, ?, ?, ?, ?, 'IMPORT', ?, ?, ?, ?, ?, ?,
-                           HASHBYTES('SHA2_256', CONCAT(?, '|', ?, '|', dbo.fn_clean_indic_text(?))), ?);
+                     source_channel, language_code, citizen_name, citizen_mobile, citizen_mobile_hash,
+                     citizen_mobile_last4, description, received_at, import_batch_id, dedupe_hash, created_by)
+                   VALUES (?, ?, ?, ?, ?, 'IMPORT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                    SELECT complaint_id AS id, ticket_no AS ticketNo FROM dbo.complaint
                    WHERE complaint_id = SCOPE_IDENTITY();""",
                 cat['code'], cat['departmentId'], cat['priorityId'], c['place']['code'], c['placeText'],
-                c['languageCode'], c['citizenName'], c['citizenMobile'], c['description'], received, batch_id,
-                c['citizenMobile'] or '', cat['code'], c['description'], user.code)
+                c['languageCode'], c['citizenName'], sealed, digest, last4, c['description'], received, batch_id,
+                pii.dedupe_hash(c['citizenMobile'], cat['code'], c['description']), user.code)
             while cur.description is None:
                 cur.nextset()
             saved = rows_of(cur)[0]
@@ -478,10 +548,10 @@ def detail(batch_id: int, user: CurrentUser = Depends(require('grievances.assign
     for r in rows:
         if r['cleaned_data'] is None:
             continue
-        row = _public_row(r['line_no'], {}, json.loads(r['cleaned_data']), user)
+        row = _public_row(r['line_no'], {}, pii.open_json(r['cleaned_data']), user)
         row['status'] = status_of[r['status']]
         row['ticketNo'] = r['ticketNo']
         results.append(row)
     counts = {s: sum(1 for r in results if r['status'] == s)
               for s in ('ready', 'duplicate', 'problem', 'skipped', 'imported')}
-    return {**batch, 'sample': _sample(batch_id), 'fields': FIELD_LABELS, 'counts': counts, 'rows': results}
+    return {**_with_sample(batch_id), 'counts': counts, 'rows': results}

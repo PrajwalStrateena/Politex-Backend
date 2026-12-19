@@ -60,6 +60,14 @@ def run_alert_rules() -> dict | None:
         return None
 
 
+def _retention() -> None:
+    from app.services.privacy import run_retention
+    try:
+        run_retention()
+    except Exception:
+        log.exception('retention: run failed')
+
+
 def start() -> None:
     global _scheduler
     settings = get_settings()
@@ -70,8 +78,11 @@ def start() -> None:
     _scheduler.add_job(run_alert_rules, 'interval', minutes=settings.alert_job_minutes, id='alert-rules',
                        next_run_time=datetime.now(_scheduler.timezone) + timedelta(minutes=1),
                        coalesce=True, max_instances=1, replace_existing=True)
+    # Retention: citizen details of long-closed complaints, once a day (nothing while no period is set)
+    _scheduler.add_job(_retention, 'cron', hour=2, minute=30, id='retention', coalesce=True, max_instances=1,
+                       replace_existing=True)
     _scheduler.start()
-    log.info('alert rules: scheduled every %s minutes', settings.alert_job_minutes)
+    log.info('alert rules: scheduled every %s minutes; retention daily at 02:30', settings.alert_job_minutes)
 
 
 def stop() -> None:

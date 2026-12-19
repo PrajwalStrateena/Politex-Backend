@@ -59,9 +59,22 @@ they then see only complaints in that place and the villages under it.
   buttons. Refused calls are written to `dbo.audit_log` as `DENIED`.
 - **Citizen numbers and addresses** are always masked in API responses. The full contact is only returned by
   `GET /api/complaints/{ticket}/contact` to roles with `pii.reveal`, and every call is audited (`REVEAL`).
-  Searching by mobile number is only possible for those roles.
-- **Audit log** (`dbo.audit_log`): sign-ins, failed sign-ins, sign-outs, reveals, password changes and resets,
-  refused calls, and every change to master data.
+  Searching by mobile number is only possible for those roles (a full number, or its last 4 digits).
+- **Encryption of citizen contact details** (`app/services/pii.py`): mobile numbers, addresses and imported
+  register rows are encrypted by the API (AES-256-GCM) before they reach the database; a keyed hash finds the
+  same number for duplicate checks. The key is `PII_KEY` in `.env`, or `secrets/pii.key` (created on first
+  start). **Back the key up apart from the database backups**: without it the numbers cannot be read. After
+  migration 006, run `python -m app.cli encrypt-pii` once to encrypt rows saved before it.
+- **Audit log** (`dbo.audit_log`, **Administration → Audit log**): sign-ins, failed sign-ins, sign-outs, reveals,
+  password changes and resets, refused calls, every change to master data, every complaint created or changed
+  (status, notes, attachments), imports, CSV exports and attachments opened, and privacy erasures. Rows name the
+  record and the fields changed, never citizen details.
+- **Retention and deletion** (`app/services/privacy.py`, **Administration → Privacy**): citizen details of
+  complaints closed longer than the agreed period are removed every night at 02:30 (off until a period is set);
+  administrators delete a citizen's details on request, by ticket or by mobile number. The complaint itself stays.
+- **Backups and TDE** (`db/ops`): `enable_tde.sql` encrypts the database files (SQL Server Standard 2019+),
+  `backup.ps1` makes an encrypted, verified backup and copies it off the machine (schedule it nightly),
+  `test_restore.ps1` proves a backup restores. See `docs/privacy/` for the breach plan and the legal review pack.
 - **AI assistant**: mobile, Aadhaar and PAN numbers, e-mail addresses and the names of citizens with complaints
   are removed from every message before it is sent to the provider (`app/services/redact.py`). It is a safety
   net, not a guarantee. Use a paid tier or a local model (Ollama) before real complaints are entered.
@@ -86,14 +99,16 @@ app/
                         GET  /api/dashboard/summary (KPI counts), /api/dashboard/needs-action,
                              /api/dashboard/wards, /trend, /breakdown?by=category|department
                              (the last three take from/to India dates, default 30 days, max 366;
-                             all limited to the user's area; no citizen contact data)
-  api/routes/alerts.py  GET  /api/alerts (status, rule, from, to, paging), /api/alerts/rules
+                             all limited to the user's area; no citizen contact data). Every one takes
+                             `ward` (a ward code) for the dashboard ward filter
+  api/routes/alerts.py  GET  /api/alerts (status, rule, ward, from, to, paging), /api/alerts/rules
                         PATCH /api/alerts/{id}/seen (audited, safe to repeat)
   services/alert_job.py runs dbo.usp_run_alert_rules hourly in the API (APScheduler; SQL Server app lock so
                              only one process runs it; ALERT_JOB_ENABLED / ALERT_JOB_MINUTES)
   api/routes/masters.py GET  /api/masters/{key} (page, pageSize, sort, search, filter.<field>),
                              /api/masters/{key}/options, /api/masters/{key}/{id},
                              /api/masters/geography/{id|root}/children, /{id}/path, /search?q=
+                             alertRule: the alert thresholds (% rise, days, minimum count), edit only
                         POST /api/masters/{key}, PUT /{id}, POST /{id}/activate|deactivate, DELETE /{id},
                              POST /{key}/import, POST /geography/{id}/move
   api/routes/complaints.py
@@ -103,8 +118,21 @@ app/
   api/routes/imports.py Excel / CSV office registers: POST /api/imports (multipart upload),
                              POST /{id}/preview (column mapping, defaults, per-row fixes), POST /{id}/commit;
                              GET /api/imports (history), /{id}
+  api/routes/reference.py
+                        GET /api/reference: geography levels, permissions, cadre designations and the
+                             constituency, read from the database (the web app keeps no copies);
+                             GET /api/public/profile (no sign-in): name and size for the sign-in page
+  api/routes/audit.py   GET /api/audit (users.manage), POST /api/audit/export (CSV downloads are recorded)
+  api/routes/privacy.py privacy contact, retention period, erase on request (users.manage)
+  services/pii.py       encryption of citizen mobiles, addresses and register rows; keyed hashes
+  services/privacy.py   anonymise, retention, encrypt-pii
   services/cleaning.py  Marathi/Hindi text cleanup, mobile and date standardisation, place-name and
                              category matching used by the import
+  services/legacy_fonts.py
+                        Kruti Dev / DevLys text to Unicode; finds legacy-font columns from the Excel font
+                             (or a guess for CSV). Shree-Lipi is detected and flagged, not converted
+  services/language.py  MR / HI / EN from the text, incl. Marathi and Hindi typed in English letters; used by
+                             the import and when a complaint is registered without a language
   core/db.py            SQL Server connection (pyodbc, ODBC Driver 18), transactions
   core/errors.py        ApiProblem: errors returned as {message, code, details}
 storage/attachments/    complaint photos and PDFs (not in git; back it up with the database)

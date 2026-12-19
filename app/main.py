@@ -8,7 +8,8 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import alerts, auth, chat, complaints, constituency, dashboard, health, imports, masters
+from app.api.routes import (alerts, audit, auth, chat, complaints, constituency, dashboard, health, imports,
+                            masters, privacy, reference)
 from app.core.auth import current_user
 from app.core.config import get_settings
 from app.core.db import DatabaseUnavailable
@@ -63,6 +64,8 @@ def create_app() -> FastAPI:
     # health and sign-in needs a signed-in user; routes add their own permission checks.
     signed_in = [Depends(current_user)]
     app.include_router(health.router, prefix='/api')
+    # /api/public/profile needs no sign-in (the sign-in page shows it); /api/reference checks it itself
+    app.include_router(reference.router, prefix='/api')
     app.include_router(auth.router, prefix='/api')
     app.include_router(chat.router, prefix='/api', dependencies=signed_in)
     app.include_router(constituency.router, prefix='/api', dependencies=signed_in)
@@ -71,6 +74,8 @@ def create_app() -> FastAPI:
     app.include_router(complaints.router, prefix='/api', dependencies=signed_in)
     app.include_router(imports.router, prefix='/api', dependencies=signed_in)
     app.include_router(alerts.router, prefix='/api', dependencies=signed_in)
+    app.include_router(audit.router, prefix='/api', dependencies=signed_in)
+    app.include_router(privacy.router, prefix='/api', dependencies=signed_in)
 
     # The frontend's apiClient reads {message, code}; the chat client reads {detail}
     @app.exception_handler(HTTPException)

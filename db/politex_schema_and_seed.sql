@@ -1681,3 +1681,416 @@ GO
 UPDATE dbo.app_setting SET setting_value = '2.2.0' WHERE setting_key = 'schema_version';
 GO
 
+
+-- ===== 004_alerts_and_language.sql =====
+/* =====================================================================
+   004 – Alert rules that close themselves, keywords in English letters
+   usp_run_alert_rules now also closes an alert when its reason is gone:
+   a ward and category no longer rising, a due date moved later, a
+   complaint updated after "no follow-up" was raised. Before this, an
+   open rising alert silenced that ward and category for good.
+   Category keywords gain Marathi typed in English letters (pani, rasta,
+   vij …) so imported text like "gavat pani nahi" finds its category.
+   Safe to run twice.
+   Run: sqlcmd -S localhost -E -C -I -f 65001 -d Politex -i 004_alerts_and_language.sql
+   ===================================================================== */
+SET NOCOUNT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+/* Raises alerts, and closes the ones whose reason is gone. Run every hour from the backend scheduler or a
+   SQL Agent job. @as_of lets you replay the rules for a past date (tests, sample data). */
+CREATE OR ALTER PROCEDURE dbo.usp_run_alert_rules
+  @as_of DATETIME2(0) = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET @as_of = COALESCE(@as_of, SYSUTCDATETIME());
+
+  -- 1. Rising complaint counts per ward and category
+  DECLARE @rule VARCHAR(40), @days INT, @pct INT, @min INT, @sev VARCHAR(10);
+  -- tempdb may use another collation than this database
+  CREATE TABLE #rising (ward_code VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL,
+                        category_code VARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL,
+                        cur INT NOT NULL, prev INT NOT NULL);
+  DECLARE rules CURSOR LOCAL FAST_FORWARD FOR
+    SELECT code, window_days, threshold_pct, min_count, severity
+    FROM dbo.alert_rule WHERE active = 1 AND rule_type = 'RISING_COUNT';
+  OPEN rules;
+  FETCH NEXT FROM rules INTO @rule, @days, @pct, @min, @sev;
+  WHILE @@FETCH_STATUS = 0
+  BEGIN
+    TRUNCATE TABLE #rising;
+    INSERT INTO #rising (ward_code, category_code, cur, prev)
+    SELECT ward_code, category_code, cur, prev
+    FROM (
+      SELECT w.ward_code, c.category_code,
+             SUM(CASE WHEN c.received_at >  DATEADD(DAY, -@days, @as_of) THEN 1 ELSE 0 END) AS cur,
+             SUM(CASE WHEN c.received_at <= DATEADD(DAY, -@days, @as_of) THEN 1 ELSE 0 END) AS prev
+      FROM dbo.complaint c
+      CROSS APPLY dbo.fn_geo_ward(c.geo_code) w
+      WHERE c.received_at >  DATEADD(DAY, -2 * @days, @as_of)
+        AND c.received_at <= @as_of
+      GROUP BY w.ward_code, c.category_code
+    ) k
+    WHERE k.cur >= @min
+      AND k.cur * 100 >= k.prev * (100 + @pct);
+
+    INSERT INTO dbo.alert (rule_code, severity, title, detail, geo_code, category_code, metric_value, baseline_value, raised_at)
+    SELECT @rule, @sev,
+           LEFT(N'Rising complaints: ' + cat.name_en + N' – ' + g.name_en, 200),
+           CONCAT(k.cur, N' complaints in the last ', @days, N' days vs ', k.prev,
+                  N' in the ', @days, N' days before'),
+           k.ward_code, k.category_code, k.cur, k.prev, @as_of
+    FROM #rising k
+    JOIN dbo.geo_node g ON g.code = k.ward_code
+    JOIN dbo.complaint_category cat ON cat.code = k.category_code
+    WHERE NOT EXISTS (SELECT 1 FROM dbo.alert a
+                      WHERE a.rule_code = @rule AND a.geo_code = k.ward_code
+                        AND a.category_code = k.category_code AND a.resolved_at IS NULL);
+
+    -- No longer rising: close it, so the next rise raises a new alert
+    UPDATE a SET resolved_at = @as_of
+    FROM dbo.alert a
+    WHERE a.rule_code = @rule AND a.resolved_at IS NULL AND a.raised_at <= @as_of
+      AND NOT EXISTS (SELECT 1 FROM #rising k WHERE k.ward_code = a.geo_code AND k.category_code = a.category_code);
+
+    FETCH NEXT FROM rules INTO @rule, @days, @pct, @min, @sev;
+  END;
+  CLOSE rules; DEALLOCATE rules;
+  DROP TABLE #rising;
+
+  -- 2. SLA breached (open complaint past due date). A complaint reopened, or due again after its date moved,
+  --    gets a new alert once the earlier one is closed.
+  INSERT INTO dbo.alert (rule_code, severity, title, detail, geo_code, category_code, complaint_id, metric_value, raised_at)
+  SELECT r.code, r.severity,
+         LEFT(N'Overdue: ' + c.ticket_no + N' – ' + cat.name_en, 200),
+         CONCAT(N'Due ', FORMAT(c.due_at, 'dd MMM yyyy HH:mm'), N', ',
+                DATEDIFF(HOUR, c.due_at, @as_of), N' h overdue with ', d.name_en),
+         c.geo_code, c.category_code, c.complaint_id, DATEDIFF(HOUR, c.due_at, @as_of), @as_of
+  FROM dbo.alert_rule r
+  JOIN dbo.complaint c ON c.due_at < @as_of AND c.received_at <= @as_of
+  JOIN dbo.complaint_status s ON s.code = c.status_code AND s.is_open = 1
+  JOIN dbo.complaint_category cat ON cat.code = c.category_code
+  JOIN dbo.department d ON d.code = c.department_code
+  WHERE r.active = 1 AND r.rule_type = 'SLA_BREACH'
+    AND NOT EXISTS (SELECT 1 FROM dbo.alert a WHERE a.rule_code = r.code AND a.complaint_id = c.complaint_id
+                    AND a.resolved_at IS NULL);
+
+  -- Due date moved later (priority changed): no longer overdue
+  UPDATE a SET resolved_at = @as_of
+  FROM dbo.alert a
+  JOIN dbo.alert_rule r ON r.code = a.rule_code AND r.rule_type = 'SLA_BREACH'
+  JOIN dbo.complaint c ON c.complaint_id = a.complaint_id
+  WHERE a.resolved_at IS NULL AND (c.due_at IS NULL OR c.due_at >= @as_of);
+
+  -- 3. Stale: open complaint with no event for N days
+  INSERT INTO dbo.alert (rule_code, severity, title, detail, geo_code, category_code, complaint_id, metric_value, raised_at)
+  SELECT r.code, r.severity,
+         LEFT(N'No follow-up: ' + c.ticket_no + N' – ' + cat.name_en, 200),
+         CONCAT(N'No update for ', DATEDIFF(DAY, ev.last_at, @as_of), N' days (status: ', s.name_en, N')'),
+         c.geo_code, c.category_code, c.complaint_id, DATEDIFF(DAY, ev.last_at, @as_of), @as_of
+  FROM dbo.alert_rule r
+  JOIN dbo.complaint c ON c.received_at <= @as_of
+  JOIN dbo.complaint_status s ON s.code = c.status_code AND s.is_open = 1
+  JOIN dbo.complaint_category cat ON cat.code = c.category_code
+  CROSS APPLY (SELECT MAX(e.created_at) AS last_at FROM dbo.complaint_event e
+               WHERE e.complaint_id = c.complaint_id AND e.created_at <= @as_of) ev
+  WHERE r.active = 1 AND r.rule_type = 'STALE_STATUS'
+    AND ev.last_at < DATEADD(DAY, -r.stale_days, @as_of)
+    AND NOT EXISTS (SELECT 1 FROM dbo.alert a WHERE a.rule_code = r.code AND a.complaint_id = c.complaint_id
+                    AND a.resolved_at IS NULL);
+
+  -- Someone followed up (a note, call or status change after the alert): close it
+  UPDATE a SET resolved_at = @as_of
+  FROM dbo.alert a
+  JOIN dbo.alert_rule r ON r.code = a.rule_code AND r.rule_type = 'STALE_STATUS'
+  WHERE a.resolved_at IS NULL
+    AND EXISTS (SELECT 1 FROM dbo.complaint_event e
+                WHERE e.complaint_id = a.complaint_id AND e.created_at > a.raised_at AND e.created_at <= @as_of);
+
+  -- Close alerts whose complaint is no longer open
+  UPDATE a SET resolved_at = @as_of
+  FROM dbo.alert a
+  JOIN dbo.complaint c ON c.complaint_id = a.complaint_id
+  JOIN dbo.complaint_status s ON s.code = c.status_code AND s.is_open = 0
+  WHERE a.resolved_at IS NULL;
+END;
+GO
+
+-- Marathi typed in English letters, for suggesting a category from imported text. Words already there are skipped.
+DECLARE @kw TABLE (code VARCHAR(32), word NVARCHAR(60));
+INSERT INTO @kw (code, word) VALUES
+  ('CAT-AGRI-PUMP', N'vij'), ('CAT-AGRI-PUMP', N'veej'), ('CAT-AGRI-PUMP', N'shetipump'), ('CAT-AGRI-PUMP', N'motor'),
+  ('CAT-CANAL', N'kalva'), ('CAT-CANAL', N'kalwa'), ('CAT-CANAL', N'avartan'), ('CAT-CANAL', N'aavartan'),
+  ('CAT-CERTIFICATE', N'dakhla'), ('CAT-CERTIFICATE', N'dakhala'), ('CAT-CERTIFICATE', N'pramanpatra'),
+  ('CAT-CROP-INSURANCE', N'pik vima'), ('CAT-CROP-INSURANCE', N'peek vima'), ('CAT-CROP-INSURANCE', N'pikvima'),
+  ('CAT-CULVERT', N'pul'), ('CAT-CULVERT', N'mori'),
+  ('CAT-FERFAR', N'ferphar'), ('CAT-FERFAR', N'varas'),
+  ('CAT-HEALTH', N'davakhana'), ('CAT-HEALTH', N'dawakhana'), ('CAT-HEALTH', N'rugnalay'), ('CAT-HEALTH', N'arogya'),
+  ('CAT-JJM', N'nal yojana'), ('CAT-JJM', N'jal jivan'),
+  ('CAT-LADKI-BAHIN', N'ladki bahin'), ('CAT-LADKI-BAHIN', N'hapta'),
+  ('CAT-PIPELINE', N'galti'), ('CAT-PIPELINE', N'galati'), ('CAT-PIPELINE', N'jalvahini'),
+  ('CAT-RATION', N'reshan'), ('CAT-RATION', N'rashan'), ('CAT-RATION', N'shidhapatrika'),
+  ('CAT-ROAD', N'rasta'), ('CAT-ROAD', N'raste'), ('CAT-ROAD', N'rastya'), ('CAT-ROAD', N'khadde'), ('CAT-ROAD', N'sadak'),
+  ('CAT-SATBARA', N'utara'), ('CAT-SATBARA', N'saatbara'),
+  ('CAT-TRANSFORMER', N'rohitra'), ('CAT-TRANSFORMER', N'dipi'),
+  ('CAT-WATER', N'pani'), ('CAT-WATER', N'paani'), ('CAT-WATER', N'tankar');
+
+UPDATE c SET keywords = LEFT(CONCAT(c.keywords, CASE WHEN c.keywords > N'' THEN N',' END, n.words), 500)
+FROM dbo.complaint_category c
+JOIN (SELECT k.code, STRING_AGG(k.word, N',') AS words
+      FROM @kw k JOIN dbo.complaint_category cc ON cc.code = k.code
+      WHERE NOT EXISTS (SELECT 1 FROM STRING_SPLIT(COALESCE(cc.keywords, N''), N',') s
+                        WHERE LTRIM(RTRIM(s.value)) = k.word)
+      GROUP BY k.code) n ON n.code = c.code;
+GO
+
+UPDATE dbo.app_setting SET setting_value = '2.3.0' WHERE setting_key = 'schema_version';
+GO
+
+-- ===== 005_alert_rule_settings.sql =====
+/* =====================================================================
+   005 – Alert rules editable under Masters
+   The office tunes the thresholds itself (% rise, minimum count, days):
+   alert_rule gets updated_at like the other masters, and checks that
+   keep each number sensible. Safe to run twice.
+   Run: sqlcmd -S localhost -E -C -I -f 65001 -d Politex -i 005_alert_rule_settings.sql
+   ===================================================================== */
+SET NOCOUNT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF COL_LENGTH('dbo.alert_rule', 'updated_at') IS NULL
+  ALTER TABLE dbo.alert_rule ADD updated_at DATETIME2(0) NOT NULL
+    CONSTRAINT df_alert_rule_updated DEFAULT SYSUTCDATETIME();
+GO
+
+IF OBJECT_ID('dbo.ck_alert_rule_numbers') IS NULL
+  ALTER TABLE dbo.alert_rule ADD CONSTRAINT ck_alert_rule_numbers CHECK (
+        (window_days   IS NULL OR window_days   BETWEEN 1 AND 90)
+    AND (threshold_pct IS NULL OR threshold_pct BETWEEN 1 AND 1000)
+    AND (min_count     IS NULL OR min_count     BETWEEN 1 AND 1000)
+    AND (stale_days    IS NULL OR stale_days    BETWEEN 1 AND 90));
+GO
+
+UPDATE dbo.app_setting SET setting_value = '2.4.0' WHERE setting_key = 'schema_version';
+GO
+
+-- ===== 006_privacy.sql =====
+/* =====================================================================
+   006 – Privacy hardening
+   - Audit log: EXPORT, ERASE and ANONYMISE actions (every create, change,
+     export and number reveal is now recorded by the API).
+   - Citizen mobile numbers and addresses are encrypted by the API
+     (AES-256-GCM, key outside the database). The columns grow to hold the
+     ciphertext; citizen_mobile_hash (keyed HMAC) finds the same number for
+     duplicate checks and search; citizen_mobile_last4 keeps the masked view.
+     Run `python -m app.cli encrypt-pii` once after this migration to encrypt
+     rows saved before it.
+   - The insert trigger no longer "cleans" citizen_mobile in SQL (the API
+     cleans it before encrypting; cleaning ciphertext would corrupt it).
+   - Retention: complaint.anonymised_at, ANONYMISED timeline events, and the
+     settings for the retention period and the privacy contact.
+   Safe to run twice.
+   Run: sqlcmd -S localhost -E -C -I -f 65001 -d Politex -i 006_privacy.sql
+   ===================================================================== */
+SET NOCOUNT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+-- Audit actions
+IF OBJECT_ID('dbo.ck_audit_log_action') IS NOT NULL
+  ALTER TABLE dbo.audit_log DROP CONSTRAINT ck_audit_log_action;
+ALTER TABLE dbo.audit_log ADD CONSTRAINT ck_audit_log_action CHECK (action IN
+  ('INSERT', 'UPDATE', 'DELETE', 'IMPORT', 'LOGIN', 'LOGIN_FAILED', 'LOGOUT', 'REVEAL',
+   'PASSWORD_CHANGE', 'PASSWORD_RESET', 'DENIED', 'EXPORT', 'ERASE', 'ANONYMISE'));
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_audit_log_created')
+  CREATE INDEX ix_audit_log_created ON dbo.audit_log(created_at DESC) INCLUDE (action, table_name, user_code);
+GO
+
+-- Encrypted citizen contact details
+IF COL_LENGTH('dbo.complaint', 'citizen_mobile') < 200
+  ALTER TABLE dbo.complaint ALTER COLUMN citizen_mobile VARCHAR(200) NULL;
+IF COL_LENGTH('dbo.complaint', 'citizen_address') < 4000
+  ALTER TABLE dbo.complaint ALTER COLUMN citizen_address NVARCHAR(2000) NULL;
+IF COL_LENGTH('dbo.complaint', 'citizen_mobile_hash') IS NULL
+  ALTER TABLE dbo.complaint ADD citizen_mobile_hash VARBINARY(32) NULL,
+                                citizen_mobile_last4 CHAR(4) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_complaint_mobile_hash')
+  CREATE INDEX ix_complaint_mobile_hash ON dbo.complaint(citizen_mobile_hash, category_code)
+    WHERE citizen_mobile_hash IS NOT NULL;
+GO
+
+-- Retention
+IF COL_LENGTH('dbo.complaint', 'anonymised_at') IS NULL
+  ALTER TABLE dbo.complaint ADD anonymised_at DATETIME2(0) NULL;
+GO
+IF OBJECT_ID('dbo.ck_complaint_event_type') IS NOT NULL
+  ALTER TABLE dbo.complaint_event DROP CONSTRAINT ck_complaint_event_type;
+ALTER TABLE dbo.complaint_event ADD CONSTRAINT ck_complaint_event_type CHECK (event_type IN
+  ('CREATED', 'STATUS_CHANGE', 'ASSIGNED', 'NOTE', 'FOLLOW_UP', 'CALL', 'IMPORTED', 'UPDATED', 'ATTACHMENT',
+   'ANONYMISED'));
+GO
+
+-- Settings: retention period (empty = off until agreed with the office) and the privacy contact
+MERGE dbo.app_setting AS t
+USING (VALUES
+  ('retention_closed_days', N'', N'Days after closing when a complaint''s citizen details are removed. Empty = off.'),
+  ('privacy_contact_name', N'', N'Person who handles privacy requests and data breaches'),
+  ('privacy_contact_phone', N'', N'Their phone number'),
+  ('privacy_contact_email', N'', N'Their e-mail address')
+) AS s (setting_key, setting_value, description)
+ON t.setting_key = s.setting_key
+WHEN NOT MATCHED THEN INSERT (setting_key, setting_value, description) VALUES (s.setting_key, s.setting_value, s.description);
+GO
+
+-- The API cleans and encrypts the mobile before saving it
+CREATE OR ALTER TRIGGER dbo.trg_complaint_insert ON dbo.complaint
+AFTER INSERT
+AS
+BEGIN
+  SET NOCOUNT ON;
+  UPDATE c SET
+    due_at            = COALESCE(c.due_at, DATEADD(HOUR, p.sla_hours, c.received_at)),
+    description_clean = COALESCE(c.description_clean, dbo.fn_clean_indic_text(c.description))
+  FROM dbo.complaint c
+  JOIN inserted i ON i.complaint_id = c.complaint_id
+  JOIN dbo.priority p ON p.code = c.priority_code;
+
+  INSERT INTO dbo.complaint_event (complaint_id, event_type, to_status, note, created_by, created_at)
+  SELECT i.complaint_id,
+         CASE WHEN i.import_batch_id IS NULL THEN 'CREATED' ELSE 'IMPORTED' END,
+         i.status_code, N'Complaint registered', i.created_by, i.received_at
+  FROM inserted i
+  WHERE NOT EXISTS (SELECT 1 FROM dbo.complaint_event e WHERE e.complaint_id = i.complaint_id);
+END;
+GO
+
+-- The list view shows only the last 4 digits; the encrypted number stays in dbo.complaint
+CREATE OR ALTER VIEW dbo.vw_complaint_list
+AS
+SELECT c.complaint_id, c.ticket_no, c.received_at, c.due_at,
+       c.status_code, s.name_en AS status_name, s.is_open,
+       c.priority_code, p.name_en AS priority_name, p.level AS priority_level,
+       c.category_code, cat.name_en AS category_name, cat.name_mr AS category_name_mr,
+       c.department_code, d.name_en AS department_name,
+       c.geo_code, g.name_en AS place_name, g.name_mr AS place_name_mr,
+       w.ward_code, wg.name_en AS ward_name, wg.name_mr AS ward_name_mr,
+       c.source_channel, c.language_code, c.citizen_name, c.citizen_mobile_last4, c.citizen_mobile_hash,
+       c.description, c.description_clean,
+       c.assigned_user, u.full_name AS assigned_user_name,
+       c.assigned_cadre, cd.full_name AS assigned_cadre_name,
+       c.resolved_at, c.closed_at, c.resolution_remarks, c.consent_basis, c.anonymised_at,
+       CAST(CASE WHEN s.is_open = 1 AND c.due_at < SYSUTCDATETIME() THEN 1 ELSE 0 END AS BIT) AS is_overdue,
+       c.updated_at
+FROM dbo.complaint c
+JOIN dbo.complaint_status s     ON s.code = c.status_code
+JOIN dbo.priority p             ON p.code = c.priority_code
+JOIN dbo.complaint_category cat ON cat.code = c.category_code
+JOIN dbo.department d           ON d.code = c.department_code
+LEFT JOIN dbo.geo_node g        ON g.code = c.geo_code
+OUTER APPLY dbo.fn_geo_ward(c.geo_code) w
+LEFT JOIN dbo.geo_node wg       ON wg.code = w.ward_code
+LEFT JOIN dbo.app_user u        ON u.code = c.assigned_user
+LEFT JOIN dbo.cadre cd          ON cd.code = c.assigned_cadre;
+GO
+
+UPDATE dbo.app_setting SET setting_value = '2.5.0' WHERE setting_key = 'schema_version';
+GO
+
+-- ===== 007_village_coordinates.sql =====
+/* =====================================================================
+   007 – Village coordinates (ward map)
+   Points for the villages that OpenStreetMap or Wikidata name the same way
+   inside Sangamner taluka (exact name or a near-identical spelling; two
+   places on one point were left out). 16 of 150: the rest are entered under
+   Masters → Geography (latitude / longitude) or come with the boundary
+   files (tracker G01). Only empty coordinates are filled. Safe to run twice.
+   Run: sqlcmd -S localhost -E -C -I -f 65001 -d Politex -i 007_village_coordinates.sql
+   ===================================================================== */
+SET NOCOUNT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+MERGE dbo.data_source AS t
+USING (VALUES
+  (7, N'OpenStreetMap: village points (Nominatim search)', N'OpenStreetMap contributors (ODbL)',
+   N'https://www.openstreetmap.org/copyright', '2026-12-18', N'Latitude / longitude of 13 villages and Sangamner town'),
+  (8, N'Wikidata: village coordinates (P625)', N'Wikidata (CC0)', N'https://www.wikidata.org/',
+   '2026-12-18', N'Latitude / longitude of 3 villages')
+) AS s (source_id, title, publisher, url, retrieved_on, notes)
+ON t.source_id = s.source_id
+WHEN NOT MATCHED THEN INSERT (source_id, title, publisher, url, retrieved_on, notes)
+  VALUES (s.source_id, s.title, s.publisher, s.url, s.retrieved_on, s.notes);
+GO
+
+UPDATE g SET latitude = v.lat, longitude = v.lon, updated_at = SYSUTCDATETIME()
+FROM dbo.geo_node g
+JOIN (VALUES
+  ('VIL-AKALAPUR', 19.278253, 74.204082),  -- Akalapur · https://www.openstreetmap.org/node/3224654544
+  ('VIL-BOTA', 19.257005, 74.144101),  -- Bota · https://www.openstreetmap.org/node/2213151068
+  ('VIL-GHARGON', 19.322733, 74.171309),  -- Ghargaon · https://www.openstreetmap.org/node/2213151069
+  ('VIL-GHULEWADI', 19.601555, 74.193456),  -- Ghulewadi · https://www.openstreetmap.org/node/3189624674
+  ('VIL-JORVEE', 19.542869, 74.278026),  -- Jorve · https://www.openstreetmap.org/node/3224627662
+  ('VIL-KAKADWADI', 19.7116, 74.2792),  -- Kakadwadi · https://www.wikidata.org/wiki/Q107222674
+  ('VIL-KANOLI', 19.5291, 74.295),  -- Kanoli · https://www.wikidata.org/wiki/Q107439593
+  ('VIL-KHARSHINDE', 19.4628, 74.4233),  -- Kharshinde · https://www.wikidata.org/wiki/Q107222819
+  ('VIL-LOHARE', 19.636482, 74.388645),  -- Lohare · https://www.openstreetmap.org/node/3224627663
+  ('VIL-MANDVE-BK', 19.337094, 73.912536),  -- Mandwe · https://www.openstreetmap.org/node/13717771186
+  ('VIL-NIMON', 19.711021, 74.193516),  -- Nimon · https://www.openstreetmap.org/node/3019801146
+  ('VIL-PIMPARNE', 19.517662, 74.278319),  -- Pimparne · https://www.openstreetmap.org/node/14210702512
+  ('VIL-SHIBLAPUR', 19.494027, 74.361137),  -- Shibalapur · https://www.openstreetmap.org/node/14210650273
+  ('VIL-WAGHAPUR', 19.413928, 74.027173),  -- Waghapur · https://www.openstreetmap.org/node/3224796671
+  ('VIL-WANKUTE', 19.294249, 74.452236),  -- Wankute · https://www.openstreetmap.org/node/3188252627
+  ('VIL-WARVANDI', 19.421937, 74.378816)   -- Varvandi · https://www.openstreetmap.org/node/2980704610
+) AS v (code, lat, lon) ON v.code = g.code
+WHERE g.latitude IS NULL AND g.longitude IS NULL;
+GO
+
+UPDATE dbo.app_setting SET setting_value = '2.6.0' WHERE setting_key = 'schema_version';
+GO
+
+-- ===== 008_cadre_designations.sql =====
+/* =====================================================================
+   008 – Cadre designations as data
+   The list of karyakarta roles (booth pramukh, village pramukh …) moves from
+   the web app's code into the database, next to the other reference lists
+   the app now reads from GET /api/reference. Safe to run twice.
+   Run: sqlcmd -S localhost -E -C -I -f 65001 -d Politex -i 008_cadre_designations.sql
+   ===================================================================== */
+SET NOCOUNT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF OBJECT_ID('dbo.cadre_designation') IS NULL
+  CREATE TABLE dbo.cadre_designation (
+    name_en    NVARCHAR(60)  NOT NULL PRIMARY KEY,   -- stored as text on dbo.cadre.designation
+    name_mr    NVARCHAR(60)  NULL,
+    sort_order INT           NOT NULL,
+    active     BIT           NOT NULL DEFAULT 1
+  );
+GO
+
+MERGE dbo.cadre_designation AS t
+USING (VALUES
+  (N'ZP gat pramukh',  N'जि.प. गट प्रमुख', 10),
+  (N'PS gan pramukh',  N'पं.स. गण प्रमुख', 20),
+  (N'Village pramukh', N'गाव प्रमुख',      30),
+  (N'Prabhag pramukh', N'प्रभाग प्रमुख',   40),
+  (N'Booth pramukh',   N'बूथ प्रमुख',      50),
+  (N'Volunteer',       N'कार्यकर्ता',       60)
+) AS s (name_en, name_mr, sort_order)
+ON t.name_en = s.name_en
+WHEN NOT MATCHED THEN INSERT (name_en, name_mr, sort_order) VALUES (s.name_en, s.name_mr, s.sort_order);
+GO
+
+UPDATE dbo.app_setting SET setting_value = '2.7.0' WHERE setting_key = 'schema_version';
+GO
