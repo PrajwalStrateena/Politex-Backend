@@ -1,8 +1,9 @@
 """
 Super Data: one ready-made contact list of everyone the MLA office has helped, read from dbo.vw_super_data:
-citizens whose complaints were resolved, and people in the Work done register.
+citizens whose complaints were resolved, people in the Work done register, and people who invited the MLA to
+an event (Events).
 
-GET  /api/super-data    page, pageSize, search (name, village, what was done), source (COMPLAINT / WORK),
+GET  /api/super-data    page, pageSize, search (name, village, what was done), source (COMPLAINT / WORK / EVENT),
                         from / to (India dates, on the date it was done)
 
 The full number is returned only to roles with pii.reveal; each page that returns full numbers is written to the
@@ -24,7 +25,7 @@ router = APIRouter(prefix='/super-data', tags=['super data'])
 
 @router.get('')
 def super_data(request: Request, page: int = 0, pageSize: int = 50, search: str | None = None,
-               source: Literal['COMPLAINT', 'WORK'] | None = None,
+               source: Literal['COMPLAINT', 'WORK', 'EVENT'] | None = None,
                to: str | None = None, user: CurrentUser = Depends(require('grievances.view'))) -> dict:
     where, params = ['1 = 1'], []
     if user.geo_scope:

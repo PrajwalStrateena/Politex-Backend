@@ -68,6 +68,11 @@ def _retention() -> None:
         log.exception('retention: run failed')
 
 
+def _event_reminders() -> None:
+    from app.services.notifications import run_event_reminders
+    run_event_reminders()
+
+
 def start() -> None:
     global _scheduler
     settings = get_settings()
@@ -81,8 +86,13 @@ def start() -> None:
     # Retention: citizen details of long-closed complaints, once a day (nothing while no period is set)
     _scheduler.add_job(_retention, 'cron', hour=2, minute=30, id='retention', coalesce=True, max_instances=1,
                        replace_existing=True)
+    # Event reminders ("coming up", "starting soon"): often, so a 1-hour reminder is not late
+    _scheduler.add_job(_event_reminders, 'interval', minutes=5, id='event-reminders',
+                       next_run_time=datetime.now(_scheduler.timezone) + timedelta(seconds=30),
+                       coalesce=True, max_instances=1, replace_existing=True)
     _scheduler.start()
-    log.info('alert rules: scheduled every %s minutes; retention daily at 02:30', settings.alert_job_minutes)
+    log.info('alert rules: scheduled every %s minutes; retention daily at 02:30; event reminders every 5 minutes',
+             settings.alert_job_minutes)
 
 
 def stop() -> None:

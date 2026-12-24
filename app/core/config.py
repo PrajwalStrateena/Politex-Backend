@@ -14,6 +14,12 @@ class LLMProvider(BaseModel):
     model: str
     api_key: str = ''
 
+    @property
+    def private(self) -> bool:
+        """Runs on this machine (Ollama): what is sent to it never leaves the office."""
+        host = self.base_url.lower()
+        return 'localhost' in host or '127.0.0.1' in host
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
@@ -62,6 +68,27 @@ class Settings(BaseSettings):
 
     llm_timeout_seconds: float = 60
     llm_max_tokens: int = 2048
+    # A model on this machine without a graphics card is slow, above all the first call that loads it
+    llm_local_timeout_seconds: float = 180
+    # Complaint text and citizen details go only to private (local) models unless this is true, e.g. once a
+    # paid plan that does not train on the data is in use. Free cloud tiers may use what is sent for training.
+    ai_cloud_for_citizen_data: bool = False
+
+    # Document reader (PDF to data): uploads kept on disk, outside the database
+    documents_dir: str = 'storage/documents'
+    doc_max_mb: int = 60
+    doc_max_pages: int = 400
+    # Pictures (scanned pages) are read at this resolution; the second reading of "read twice" uses doc_check_dpi
+    doc_dpi: int = 200
+    doc_check_dpi: int = 150
+    # Pages read at the same time: a cloud model takes several, a model on this computer one
+    doc_cloud_parallel: int = 4
+    # Thinking a cloud model may do per page (none, low, medium); low reads tables more carefully
+    doc_reasoning_effort: str = 'low'
+    # For the cost shown before reading and after: price of the cloud model per million tokens, and the rupee rate
+    doc_price_in_usd_per_m: float = 1.50
+    doc_price_out_usd_per_m: float = 7.50
+    usd_to_inr: float = 90.0
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -93,11 +120,18 @@ class Settings(BaseSettings):
                 api_key=self.llm_fallback_api_key,
             ),
         ]
-        return [
-            p
-            for p in candidates
-            if p.base_url and p.model and (p.api_key or 'localhost' in p.base_url or '127.0.0.1' in p.base_url)
-        ]
+        return [p for p in candidates if p.base_url and p.model and (p.api_key or p.private)]
+
+    def timeout_for(self, providers: list[LLMProvider]) -> float:
+        """Seconds to wait for an answer: longer when a local model may have to answer."""
+        if any(p.private for p in providers):
+            return max(self.llm_timeout_seconds, self.llm_local_timeout_seconds)
+        return self.llm_timeout_seconds
+
+    @property
+    def citizen_data_providers(self) -> list[LLMProvider]:
+        """Providers that may see complaint text: local ones, or any once the office allows cloud use."""
+        return self.providers if self.ai_cloud_for_citizen_data else [p for p in self.providers if p.private]
 
 
 @lru_cache

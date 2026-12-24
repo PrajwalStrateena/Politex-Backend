@@ -70,11 +70,22 @@ def main() -> None:
     r.add_argument('--code', required=True)
     sub.add_parser('list-users', help='list accounts')
     sub.add_parser('encrypt-pii', help='encrypt citizen mobiles, addresses and register rows saved in plain text')
+    fam = sub.add_parser('import-families', help='load the family list exported by the voter software (PDF or CSV)')
+    fam.add_argument('file', help='Families.pdf (the "Voter Address Family" report) or families_flat.csv')
+    fam.add_argument('--by', help='user code recorded as the loader')
     args = parser.parse_args()
     if args.command == 'create-user':
         create_user(args.code, args.name, args.email, args.role, args.mobile)
     elif args.command == 'reset-password':
         reset_password(args.code)
+    elif args.command == 'import-families':
+        from pathlib import Path
+        from app.services.families import load
+        result = load(Path(args.file), args.by)
+        print(f"Loaded {result['families']} families ({result['people']} people), {result['withVillage']} with a "
+              f"village, {result['withLocality']} with a locality")
+        for raw, code, how, n in result['matches']:
+            print(f'  {n:>6}  {raw or "(blank)":<42} -> {code or "-":<24} {how}')
     elif args.command == 'encrypt-pii':
         from app.services.privacy import encrypt_existing
         print('Encrypted: {complaints} complaints, {registerRows} imported register rows'.format(**encrypt_existing()))

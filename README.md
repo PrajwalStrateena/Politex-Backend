@@ -106,8 +106,27 @@ app/
                              DELETE /{id}: help given to people (jobs, schemes…). Mobiles encrypted; the full
                              number only with pii.reveal (each page audited). Needs migrations 009 to 011
   api/routes/super_data.py
-                        GET  /api/super-data: Super Data, one contact list of resolved complaints and work done
-                             (dbo.vw_super_data). Full numbers with pii.reveal (each page audited). Needs 009 to 011
+                        GET  /api/super-data: Super Data, one contact list of resolved complaints, work done
+                             and people who invited the MLA (dbo.vw_super_data, source COMPLAINT | WORK | EVENT).
+                             Full numbers with pii.reveal (each page audited). Needs 009 to 012
+  api/routes/events.py  GET  /api/events (from/to India dates, max 100 days; status, type, search), /meta,
+                             /summary, /{id}; POST, PUT /{id}, PATCH /{id}/status, DELETE /{id}: the MLA's
+                             invitations and functions for the calendar. Inviter mobiles encrypted like Work done.
+                             Permissions events.view / events.manage (not given to VIEWER or FIELD: the schedule
+                             says where the MLA will be). Needs migration 012
+  api/routes/ai.py      GET  /api/ai/status; POST /api/ai/complaint/suggest (category, priority, summary),
+                             /api/ai/complaint/{ticket}/reply (status message for the citizen),
+                             /api/ai/event/{id}/message (wishes or thanks), /api/ai/briefing (dashboard figures).
+                             Complaint text goes only to a model on this computer (Ollama) unless
+                             AI_CLOUD_FOR_CITIZEN_DATA=true; event messages use a placeholder for the inviter's name;
+                             the briefing sends counts only. Every call is audited (action AI). Needs migration 014
+  api/routes/notifications.py
+                        GET  /api/notifications (latest, unread count, 30 days), POST /{id}/read, /read-all:
+                             the header bell. Read state per user
+  services/notifications.py
+                             notify() from the API (new invitation, moved, cancelled, accepted, declined);
+                             run_event_reminders() every 5 minutes from the scheduler: "coming up" within 24 h
+                             and "starting soon" within the event's reminder time, once each per start time
   api/routes/alerts.py  GET  /api/alerts (status, rule, ward, from, to, paging), /api/alerts/rules
                         PATCH /api/alerts/{id}/seen (audited, safe to repeat)
   services/alert_job.py runs dbo.usp_run_alert_rules hourly in the API (APScheduler; SQL Server app lock so
@@ -148,6 +167,36 @@ db/                     Politex.bak, politex_schema_and_seed.sql, README.md
   services/llm.py       OpenAI-compatible client with provider fallback and streaming
   services/prompts.py   system prompts per mode + ground rules
 ```
+
+## Document reader (PDF to checked data)
+
+`/api/documents` (screen: **Document reader**) turns PDFs into data the office checks before saving:
+
+| Type | Saved to | Checks |
+| --- | --- | --- |
+| **Voter roll** (one part, as downloaded from the CEO site) | `campaign.elector`, its own schema; only roles with `campaign.view` (ADMIN, MLA, PA). Never joined with complaints, Work done or Super Data. | EPIC format, ages 18-120, gender and relation read from the printed labels, repeated serials or EPICs, **serial gaps** (a skipped voter), **count against the totals printed on the roll** |
+| **Form 20** (booth-wise result sheet) | `dbo.booth_result`, `dbo.booth_candidate_votes` against an election | each row's candidate votes against its valid total and total; repeated booths; **column totals against the declared result** in Election history (this also matches the sheet's Marathi names to the candidates) |
+| **Any table** (beneficiary lists, office replies…) | not saved: Excel download | same number of cells and columns on every row and page |
+
+How a page is read, cheapest first (`app/services/doc_reader.py`): a PDF with a real text layer goes to the
+model as text; Kruti Dev text is converted first (`legacy_fonts.py`); a scanned page goes as a picture, voter
+roll pages cut into three strips at the white space between rows of boxes so no box is skipped. The model only
+copies what is printed; code decides relation, gender and every check. **Read twice** reads each picture again
+at another resolution and flags every field the two readings disagree on (double the cost).
+
+Nothing is saved while a record is flagged (the office corrects it, accepts it as read, or leaves it out), and a
+failed check over the whole document must be confirmed; both are in the audit log.
+
+**Which model:** Form 20 has no personal data, so it uses the primary model (Gemini). Voter rolls and tables
+hold names, so they use only the model on this computer unless `AI_CLOUD_FOR_CITIZEN_DATA=true` (paid plan).
+The local Gemma model is **not good enough for scanned pages**: in tests it took 1-2 minutes per strip, dropped
+EPIC digits, misspelled names and shifted Form 20 columns (the checks flagged every such row). Use a paid
+Gemini Flash plan for real rolls. Cost is shown before reading: roughly Rs 50-80 per 30-page roll part (90 strip reads; the
+model's thinking adds to the estimate), about double with Read twice (`DOC_PRICE_*`, `USD_TO_INR`).
+
+Settings: `DOCUMENTS_DIR` (PDFs are kept on disk, outside the database, under `storage/`), `DOC_MAX_MB`,
+`DOC_MAX_PAGES`, `DOC_DPI` / `DOC_CHECK_DPI`, `DOC_CLOUD_PARALLEL`, `DOC_REASONING_EFFORT`.
+Database: run `db/migrations/015_document_reader.sql`.
 
 ## Choosing a model (free options)
 

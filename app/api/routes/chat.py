@@ -70,7 +70,7 @@ async def chat(request: ChatRequest) -> ChatReply:
             messages,
             temperature=TEMPERATURE[request.mode],
             max_tokens=settings.llm_max_tokens,
-            timeout=settings.llm_timeout_seconds,
+            timeout=settings.timeout_for(settings.providers),
         )
     except LLMError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -90,7 +90,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 messages,
                 temperature=TEMPERATURE[request.mode],
                 max_tokens=settings.llm_max_tokens,
-                timeout=settings.llm_timeout_seconds,
+                timeout=settings.timeout_for(settings.providers),
             ):
                 last = delta
                 yield _sse({'type': 'delta', 'text': delta.text})

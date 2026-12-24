@@ -8,13 +8,15 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import (alerts, audit, auth, chat, complaints, constituency, dashboard, health, imports,
-                            masters, privacy, reference, super_data, work_done)
+from app.api.routes import (ai, alerts, audit, auth, chat, complaints, constituency, dashboard, documents, events,
+                            families,
+                            health, imports, masters, notifications, privacy, reference, super_data, voter_roll,
+                            work_done)
 from app.core.auth import current_user
 from app.core.config import get_settings
 from app.core.db import DatabaseUnavailable
 from app.core.errors import ApiProblem
-from app.services import alert_job
+from app.services import alert_job, doc_reader
 
 ERROR_CODES = {404: 'NOT_FOUND', 405: 'NOT_ALLOWED', 413: 'TOO_LARGE', 501: 'READ_ONLY', 503: 'UNAVAILABLE'}
 
@@ -24,6 +26,8 @@ logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(messag
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     alert_job.start()
+    documents.bind_loop()
+    doc_reader.recover_interrupted()
     yield
     alert_job.stop()
 
@@ -68,6 +72,7 @@ def create_app() -> FastAPI:
     app.include_router(reference.router, prefix='/api')
     app.include_router(auth.router, prefix='/api')
     app.include_router(chat.router, prefix='/api', dependencies=signed_in)
+    app.include_router(ai.router, prefix='/api', dependencies=signed_in)
     app.include_router(constituency.router, prefix='/api', dependencies=signed_in)
     app.include_router(dashboard.router, prefix='/api', dependencies=signed_in)
     app.include_router(masters.router, prefix='/api', dependencies=signed_in)
@@ -78,6 +83,11 @@ def create_app() -> FastAPI:
     app.include_router(privacy.router, prefix='/api', dependencies=signed_in)
     app.include_router(work_done.router, prefix='/api', dependencies=signed_in)
     app.include_router(super_data.router, prefix='/api', dependencies=signed_in)
+    app.include_router(events.router, prefix='/api', dependencies=signed_in)
+    app.include_router(notifications.router, prefix='/api', dependencies=signed_in)
+    app.include_router(documents.router, prefix='/api', dependencies=signed_in)
+    app.include_router(voter_roll.router, prefix='/api', dependencies=signed_in)
+    app.include_router(families.router, prefix='/api', dependencies=signed_in)
 
     # The frontend's apiClient reads {message, code}; the chat client reads {detail}
     @app.exception_handler(HTTPException)
