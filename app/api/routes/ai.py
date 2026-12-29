@@ -6,6 +6,12 @@ POST /api/ai/complaint/suggest         category, priority and an English summary
 POST /api/ai/complaint/{ticket}/reply  a short status message for the citizen (SMS / WhatsApp)
 POST /api/ai/event/{id}/message        wishes for an event, or thanks for the invitation
 POST /api/ai/briefing                  what needs attention, from the dashboard figures
+POST /api/ai/suggestions/{id}/decision what staff did with a suggestion: ACCEPTED, EDITED or REJECTED (P04)
+GET  /api/ai/suggestions/stats         accept / edit / reject rates, confidence and cost per task and model
+
+Suggestions queue (P04, app/services/ai_suggestions.py): every answer is stored with its model, prompt version,
+tokens, cost and (for triage) the model's confidence, and returned with a suggestionId. The AI never writes to a
+record; staff apply the suggestion, and what they did is recorded and audited.
 
 Privacy:
 - Complaint text goes only to providers on this machine (Ollama) unless AI_CLOUD_FOR_CITIZEN_DATA=true
@@ -27,11 +33,12 @@ from pydantic import BaseModel, Field
 from app.api.routes.alerts import scope_clause
 from app.api.routes.complaints import _complaint_id
 from app.api.routes.dashboard import area_clause, summary
-from app.core.auth import CurrentUser, audit, require
+from app.core.auth import CurrentUser, audit, require, require_any
 from app.core.config import LLMProvider, get_settings
 from app.core.db import query, query_one
 from app.core.errors import ApiProblem, not_found
-from app.services.llm import LLMError, complete_chat
+from app.services import ai_suggestions
+from app.services.llm import LLMError, TextReply, complete_text
 from app.services.prompts import GROUND_RULES
 from app.services.redact import redact
 
@@ -48,20 +55,20 @@ def _constituency() -> str:
 
 
 async def _ask(providers: list[LLMProvider], system: str, user_text: str, max_tokens: int,
-               temperature: float = 0.3) -> tuple[str, LLMProvider]:
-    """One answer from the first provider that responds, and which provider it was."""
+               temperature: float = 0.3) -> tuple[str, LLMProvider, TextReply]:
+    """One answer from the first provider that responds, which provider it was, and the reply with its tokens."""
     if not providers:
         raise ApiProblem(503, 'AI_UNAVAILABLE', 'No AI model is set up for this. See Politex-Backend/.env.')
     settings = get_settings()
     try:
-        result = await complete_chat(providers, [{'role': 'system', 'content': system},
+        result = await complete_text(providers, [{'role': 'system', 'content': system},
                                                  {'role': 'user', 'content': user_text}],
                                      temperature=temperature, max_tokens=max_tokens,
                                      timeout=settings.timeout_for(providers))
     except LLMError as error:
         raise ApiProblem(503, 'AI_UNAVAILABLE', str(error)) from error
     provider = next((p for p in providers if p.name == result.provider), providers[0])
-    return result.text.strip(), provider
+    return result.text.strip(), provider, result
 
 
 def _record(user: CurrentUser, request: Request, table: str, key: str, task: str, provider: LLMProvider) -> None:
@@ -116,10 +123,12 @@ async def suggest(body: SuggestIn, request: Request,
     categories = await run_in_threadpool(query, """SELECT code, name_en, name_mr, default_priority
                                                     FROM dbo.complaint_category WHERE active = 1 ORDER BY name_en""")
     priorities = await run_in_threadpool(query, 'SELECT code, name_en FROM dbo.priority ORDER BY code')
+    place = await run_in_threadpool(query, 'SELECT TOP 1 state FROM dbo.constituency WHERE active = 1')
+    state = place[0]['state'] if place and place[0]['state'] else 'India'
     text, _ = await run_in_threadpool(redact, body.description)
     listing = '\n'.join(f"- {c['code']}: {c['name_en']}" + (f" / {c['name_mr']}" if c['name_mr'] else '')
                         for c in categories)
-    system = f"""You sort citizen complaints for an MLA's office in Maharashtra. Complaints may be in Marathi,
+    system = f"""You sort citizen complaints for an MLA's office in {state}. Complaints may be in Marathi,
 Hindi, English, or Marathi typed in English letters.
 
 Categories:
@@ -128,18 +137,27 @@ Categories:
 Priorities: {', '.join(p['code'] for p in priorities)}. CRITICAL only for danger to life or health, or a whole
 village without water or power; HIGH for many people affected or an urgent deadline; LOW for routine requests.
 
+confidence: how sure you are of the category, from 0 (a guess) to 1 (certain).
+
 Reply with JSON only, no other text:
 {{"category": "<one code from the list>", "priority": "<one priority code>",
-  "summary": "<one short English sentence: what, where, since when>"}}"""
-    answer, provider = await _ask(providers, system, text, max_tokens=200, temperature=0.1)
+  "summary": "<one short English sentence: what, where, since when>", "confidence": <0 to 1>}}"""
+    answer, provider, reply = await _ask(providers, system, text, max_tokens=200, temperature=0.1)
     data = _json_object(answer)
     codes = {c['code']: c for c in categories}
     category = data.get('category') if data.get('category') in codes else None
     priority = data.get('priority') if data.get('priority') in {p['code'] for p in priorities} else None
     if category and not priority:
         priority = codes[category]['default_priority']
+    try:
+        confidence = min(max(float(data.get('confidence')), 0.0), 1.0) if category else None
+    except (TypeError, ValueError):
+        confidence = None
+    suggestion = {'category': category, 'priority': priority, 'summary': str(data.get('summary') or '')[:300] or None}
     await run_in_threadpool(_record, user, request, 'complaint', 'new', 'suggest category', provider)
-    return {'category': category, 'priority': priority, 'summary': str(data.get('summary') or '')[:300] or None,
+    suggestion_id = await run_in_threadpool(ai_suggestions.record, 'COMPLAINT_TRIAGE', 'complaint', 'new', reply,
+                                            suggestion, user, confidence)
+    return {**suggestion, 'confidence': confidence, 'suggestionId': suggestion_id,
             'provider': provider.name, 'private': provider.private}
 
 
@@ -180,9 +198,11 @@ to a citizen about their complaint, to send by SMS or WhatsApp.
 - End with: "- आमदार कार्यालय" in Marathi or Hindi, "- MLA Office" in English.
 - Reply with the message only.
 {GROUND_RULES}"""
-    answer, provider = await _ask(providers, system, facts_text, max_tokens=300)
+    answer, provider, reply = await _ask(providers, system, facts_text, max_tokens=300)
     await run_in_threadpool(_record, user, request, 'complaint', ticket, 'draft citizen reply', provider)
-    return {'text': answer, 'provider': provider.name, 'private': provider.private}
+    suggestion_id = await run_in_threadpool(ai_suggestions.record, 'CITIZEN_REPLY', 'complaint', ticket, reply,
+                                            {'text': answer, 'language': body.language}, user)
+    return {'text': answer, 'suggestionId': suggestion_id, 'provider': provider.name, 'private': provider.private}
 
 
 # ------------------------------------------------------------------ event: message
@@ -224,11 +244,14 @@ invited the MLA to an occasion, to send by WhatsApp.
 - Address the person exactly as {NAME_SLOT} (keep these characters, they are replaced with the real name).
 - End with "- आमदार" in Marathi or Hindi, "- MLA" in English.
 - Reply with the message only."""
-    answer, provider = await _ask(get_settings().providers, system, facts, max_tokens=250, temperature=0.6)
+    answer, provider, reply = await _ask(get_settings().providers, system, facts, max_tokens=250, temperature=0.6)
     name = row['inviter_name'] or ''
     text = answer.replace(NAME_SLOT, name) if name else answer.replace(NAME_SLOT, '').replace(' ,', ',')
     await run_in_threadpool(_record, user, request, 'event', str(event_id), f'draft {body.kind} message', provider)
-    return {'text': text, 'provider': provider.name, 'private': provider.private}
+    # Stored with the name slot: the inviter's name stays out of the suggestions table
+    suggestion_id = await run_in_threadpool(ai_suggestions.record, 'EVENT_MESSAGE', 'event', str(event_id), reply,
+                                            {'text': answer, 'kind': body.kind, 'language': body.language}, user)
+    return {'text': text, 'suggestionId': suggestion_id, 'provider': provider.name, 'private': provider.private}
 
 
 # ------------------------------------------------------------------ dashboard briefing
@@ -304,7 +327,29 @@ are, with no title above them:
 - Actions must be practical for the office (follow up with an office, visit a ward, call a meeting).
 - If there is little data, say so in one line instead of padding.
 {GROUND_RULES}"""
-    answer, provider = await _ask(get_settings().providers, system, facts, max_tokens=700)
+    answer, provider, reply = await _ask(get_settings().providers, system, facts, max_tokens=700)
     await run_in_threadpool(_record, user, request, 'dashboard', body.ward or 'all', 'briefing', provider)
-    return {'text': answer, 'provider': provider.name, 'private': provider.private,
+    suggestion_id = await run_in_threadpool(ai_suggestions.record, 'BRIEFING', 'dashboard', body.ward or 'all',
+                                            reply, {'text': answer, 'language': body.language}, user)
+    return {'text': answer, 'suggestionId': suggestion_id, 'provider': provider.name, 'private': provider.private,
             'generatedAt': query_one('SELECT SYSUTCDATETIME() AS t')['t']}
+
+
+# ------------------------------------------------------------------ suggestions queue (P04)
+
+class DecisionIn(BaseModel):
+    outcome: ai_suggestions.Outcome
+    text: str | None = Field(default=None, max_length=8000, description='The text that was used (accepted or edited)')
+
+
+@router.post('/suggestions/{suggestion_id}/decision')
+def decision(suggestion_id: int, body: DecisionIn, request: Request,
+             user: CurrentUser = Depends(require_any('grievances.view', 'events.view'))) -> dict:
+    """What staff did with an AI suggestion: used it as it was, used it after editing, or did not use it."""
+    return ai_suggestions.decide(suggestion_id, body.outcome, body.text, user, request)
+
+
+@router.get('/suggestions/stats')
+def suggestion_stats(days: int = 30, user: CurrentUser = Depends(require_any('users.manage', 'reports.view'))) -> dict:
+    """How often staff accept, edit or reject AI suggestions, per task and model, and what they cost."""
+    return {'days': days, 'rows': ai_suggestions.stats(min(max(days, 1), 366))}

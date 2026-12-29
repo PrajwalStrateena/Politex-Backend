@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from app.core.config import LLMProvider
+from app.core.config import LLMProvider, get_settings
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ def _request_body(provider: LLMProvider, messages: list[dict], temperature: floa
     if provider.private:
         # Local models "think" before answering; on a CPU that takes most of a minute for the same answer
         body['reasoning_effort'] = 'none'
+    elif effort := get_settings().llm_reasoning_effort.strip():
+        # Cloud models that think by default could otherwise use the whole allowance thinking
+        body['reasoning_effort'] = effort
     return body
 
 
@@ -173,3 +176,45 @@ async def complete_chat(
         last = delta
     assert last is not None
     return Delta(text=''.join(parts), provider=last.provider, model=last.model)
+
+
+@dataclass
+class TextReply:
+    text: str
+    provider: str
+    model: str
+    private: bool
+    tokens_in: int
+    tokens_out: int
+
+
+async def complete_text(
+    providers: list[LLMProvider],
+    messages: list[dict],
+    *,
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+) -> TextReply:
+    """Whole reply at once, not streamed, with the tokens used (for the cost of each AI suggestion)."""
+    if not providers:
+        raise LLMError('No language model is configured. Add an API key to Politex-Backend/.env.')
+    failures: list[str] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10)) as client:
+        for provider in providers:
+            try:
+                response = await client.post(f'{provider.base_url.rstrip("/")}/chat/completions',
+                                             headers=_headers(provider),
+                                             json=_request_body(provider, messages, temperature, max_tokens, False))
+                response.raise_for_status()
+                reply = response.json()
+                text = (reply.get('choices') or [{}])[0].get('message', {}).get('content') or ''
+                if not text.strip():
+                    raise ValueError('empty reply')
+                usage = reply.get('usage') or {}
+                return TextReply(text, provider.name, provider.model, provider.private,
+                                 int(usage.get('prompt_tokens') or 0), int(usage.get('completion_tokens') or 0))
+            except (httpx.HTTPError, ValueError) as error:
+                log.warning('LLM provider %s failed: %s', provider.name, _describe(error))
+                failures.append(f'{provider.name}: {_describe(error)}')
+    raise LLMError('The language model is unavailable (' + '; '.join(failures) + '). Try again shortly.')

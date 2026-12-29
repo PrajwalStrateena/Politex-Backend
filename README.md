@@ -1,8 +1,10 @@
 # Politex-Backend
 
-FastAPI backend for POLITEX. It serves:
+FastAPI backend for POLITEX. One installation serves **many politicians' offices**, each with its own
+database, files and encryption key (see [Offices](#offices-multi-tenant) and `docs/ONBOARDING.md`). It serves:
 
-- **Constituency and election data** for 217 – Sangamner from the SQL Server database (`db/`)
+- **Constituency and election data** for each office's constituency from its SQL Server database (`db/`;
+  the first office is 217 – Sangamner)
 - **Grievance tracking**: register complaints by ward, status workflow, SLA due dates, timeline, attachments
 - **Masters** (geography, offices, categories, priorities, users, roles, cadre…): read, add, edit, import
 - **Dashboard** complaint summary
@@ -22,6 +24,27 @@ uvicorn app.main:app --reload --port 8080
 - API docs: http://localhost:8080/api/docs
 - The frontend (`ems-frontend`, `npm run dev`) proxies `/api` to port 8080, so open the app at
   http://localhost:3000 and sign in.
+
+## Offices (multi-tenant)
+
+Without `CATALOG_DB` the installation is one office (the database `DB_NAME`), as before. With it:
+
+- **Isolation**: every office has its own database (`Politex_<CODE>`), its own files
+  (`storage/tenants/<CODE>/`) and its own key for citizen numbers (`secrets/tenants/<CODE>/pii.key`). Users,
+  sessions, complaints, voters and families never share a table, so one office cannot see another's data even
+  through a faulty query, and a session or password from one office is refused by every other.
+- **Which office**: from the request's web address (`app/core/tenancy.py`): a hostname listed for the office,
+  else `<code>.<TENANT_BASE_DOMAIN>`, else `DEFAULT_TENANT`. Unknown addresses get 404, suspended offices 403.
+  The current office is a context variable; `app.core.db` connects to its database, so routes need no changes.
+- **Jobs**: alert rules, retention and event reminders run once per active office.
+- **Onboarding**: `python -m app.cli tenant create ... --pack <folder>` builds the database from the schema and
+  migrations, loads the constituency's public data from a data pack of CSV files (`app/services/data_pack.py`,
+  template in `db/tenant/data-pack-template/`) and creates the first administrator. Step by step:
+  `docs/ONBOARDING.md`.
+- **Upgrades**: `python -m app.cli tenant migrate --all` runs new migrations on every office
+  (`dbo.schema_migration` records what each has had).
+- **Hosting**: `Dockerfile`, `../ems-frontend/Dockerfile` and `../deploy/docker-compose.yml` run it on Linux
+  with SQL logins (`DB_USER`, `DB_PASSWORD`) behind one web address per office.
 
 ## Sign-in and accounts
 
@@ -78,6 +101,29 @@ they then see only complaints in that place and the villages under it.
 - **AI assistant**: mobile, Aadhaar and PAN numbers, e-mail addresses and the names of citizens with complaints
   are removed from every message before it is sent to the provider (`app/services/redact.py`). It is a safety
   net, not a guarantee. Use a paid tier or a local model (Ollama) before real complaints are entered.
+- **Consent at intake** (P01): the privacy notice is shown in Marathi or English on the complaint form; a name,
+  mobile or address is only saved with the citizen's consent to handle the complaint, and status updates and office
+  news are separate opt-ins. Each complaint keeps its consent, who asked, when and the notice version (migration 025).
+- **Purpose wall** (P02): complaint screens run their queries as the database user `politex_casework`, campaign
+  screens (voter roll, families, document reader, election history) as `politex_campaign`; SQL Server denies each
+  the other's tables, so complaint records can never be joined with election or campaign data
+  (`app/core/purpose.py`, migration 026). Prove it with `python -m app.cli check-purpose-wall`.
+- **Database guide**: `docs/DATABASE.md` explains every table and column in plain English, with a glossary of
+  election terms (AC, EPIC, ZP gat, PS gan…); diagrams `docs/database-flow.png` and `docs/database-relations.png`.
+  The same descriptions are stored in the database (hover a column in SSMS). Add a table or column → describe it in
+  `db/docs/descriptions.py`, run `python db/docs/build_docs.py` (and `db/docs/diagrams.py` for the pictures).
+- **Scheme work**: Work done can record one piece of work that helped many people (e.g. houses sanctioned under a
+  scheme, forms approved at a camp) with its list of beneficiaries; each person is a Work done row linked to it, so
+  all of them are in Super Data with the scheme's name (migration 029, `POST /api/work-done/schemes`).
+- **Demo data**: `python -m app.cli demo-data load` adds sample complaints, alerts, events, Work done (with scheme
+  work) and decided AI suggestions so the AI briefing, drafts and statistics can be tried; `demo-data remove` deletes
+  exactly those rows. Its mobiles are made-up `90000 0xxxx` numbers: never call them.
+- **Data processors** (P03): Administration > Privacy lists who processes citizens' data, where, and whether a
+  contract is signed (AI providers are listed from the settings); citizens see the list with the notice and at
+  `/api/public/processors`. What the contracts must say: `docs/privacy/processor-contracts.md`.
+- **AI suggestions queue** (P04): every AI answer is stored in `dbo.ai_suggestion` with its model, prompt version,
+  tokens, cost and confidence; the AI never edits a record, and what staff did with each suggestion (accepted,
+  edited, rejected) is recorded and audited (migration 027, `/api/ai/suggestions/stats`).
 - **Browser hardening**: `X-Frame-Options: DENY`, `nosniff`, no caching of API responses, and writes from other
   websites are refused (`BAD_ORIGIN`).
 - **HTTPS**: serve the app and API over HTTPS before real use (a reverse proxy such as IIS or nginx with the
@@ -89,7 +135,11 @@ they then see only complaints in that place and the villages under it.
 ```
 app/
   main.py               app factory: CORS, routers under /api
-  core/config.py        settings from .env (constituency, LLM providers)
+  core/config.py        settings from .env (database, offices, LLM providers)
+  core/tenancy.py       offices: the catalog, which office a request is for, the current office
+  services/provisioning.py
+                        create an office's database, run migrations, the catalog (python -m app.cli tenant)
+  services/data_pack.py load / export an office's public data (places, results, MLAs) as CSV files
   api/routes/health.py  GET  /api/health
   api/routes/chat.py    GET  /api/chat/config, POST /api/chat, POST /api/chat/stream (SSE)
   api/routes/constituency.py

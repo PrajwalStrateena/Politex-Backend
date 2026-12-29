@@ -7,7 +7,8 @@ MODES: list[ModeInfo] = [
     ModeInfo(
         id='assistant',
         label='Assistant',
-        description='Questions about governance, schemes, procedures and the constituency.',
+        description='Schemes, procedures and the constituency, and reports on the office’s own work: complaints '
+                    'resolved, people helped.',
     ),
     ModeInfo(
         id='analysis',

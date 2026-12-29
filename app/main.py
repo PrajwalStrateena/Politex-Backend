@@ -9,13 +9,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes import (ai, alerts, audit, auth, chat, complaints, constituency, dashboard, documents, events,
-                            families,
-                            health, imports, masters, notifications, privacy, reference, super_data, voter_roll,
+                            expenses, families,
+                            health, imports, masters, notifications, privacy, reference, reports, super_data, voter_roll,
                             work_done)
 from app.core.auth import current_user
 from app.core.config import get_settings
 from app.core.db import DatabaseUnavailable
 from app.core.errors import ApiProblem
+from app.core.purpose import PurposeMiddleware
+from app.core.tenancy import TenantMiddleware, UnknownTenant
 from app.services import alert_job, doc_reader
 
 ERROR_CODES = {404: 'NOT_FOUND', 405: 'NOT_ALLOWED', 413: 'TOO_LARGE', 501: 'READ_ONLY', 503: 'UNAVAILABLE'}
@@ -37,14 +39,6 @@ def create_app() -> FastAPI:
     app = FastAPI(title='POLITEX API', version='0.1.0', docs_url='/api/docs', openapi_url='/api/openapi.json',
                   lifespan=lifespan)
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origin_list,
-        allow_credentials=True,
-        allow_methods=['*'],
-        allow_headers=['*'],
-    )
-
     # Browser hardening on every response, and a same-origin check on every write
     @app.middleware('http')
     async def security(request: Request, call_next):
@@ -63,6 +57,18 @@ def create_app() -> FastAPI:
         if settings.cookie_secure:
             response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
         return response
+
+    # Casework or campaign: which database user the request's queries run as (purpose wall)
+    app.add_middleware(PurposeMiddleware)
+    # Which office the request is for (from its web address); outside the security headers, inside CORS
+    app.add_middleware(TenantMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=['*'],
+        allow_headers=['*'],
+    )
 
     # Same /api prefix the frontend's apiClient and Vite proxy use. Everything except
     # health and sign-in needs a signed-in user; routes add their own permission checks.
@@ -83,11 +89,13 @@ def create_app() -> FastAPI:
     app.include_router(privacy.router, prefix='/api', dependencies=signed_in)
     app.include_router(work_done.router, prefix='/api', dependencies=signed_in)
     app.include_router(super_data.router, prefix='/api', dependencies=signed_in)
+    app.include_router(reports.router, prefix='/api', dependencies=signed_in)
     app.include_router(events.router, prefix='/api', dependencies=signed_in)
     app.include_router(notifications.router, prefix='/api', dependencies=signed_in)
     app.include_router(documents.router, prefix='/api', dependencies=signed_in)
     app.include_router(voter_roll.router, prefix='/api', dependencies=signed_in)
     app.include_router(families.router, prefix='/api', dependencies=signed_in)
+    app.include_router(expenses.router, prefix='/api', dependencies=signed_in)
 
     # The frontend's apiClient reads {message, code}; the chat client reads {detail}
     @app.exception_handler(HTTPException)
@@ -117,6 +125,11 @@ def create_app() -> FastAPI:
         logging.getLogger('politex').exception('Unhandled error', exc_info=error)
         message = 'Something went wrong on the server. The error has been logged.'
         return JSONResponse({'message': message, 'code': 'SERVER_ERROR', 'detail': message}, status_code=500)
+
+    @app.exception_handler(UnknownTenant)
+    async def unknown_tenant(_: Request, error: UnknownTenant) -> JSONResponse:
+        message = 'No office is set up at this address.'
+        return JSONResponse({'message': message, 'code': 'UNKNOWN_OFFICE', 'detail': message}, status_code=404)
 
     @app.exception_handler(DatabaseUnavailable)
     async def db_error(_: Request, error: DatabaseUnavailable) -> JSONResponse:

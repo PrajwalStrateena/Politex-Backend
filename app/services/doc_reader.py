@@ -30,6 +30,7 @@ import pymupdf
 
 from app.core.config import LLMProvider, get_settings
 from app.core.db import query, query_one, transaction
+from app.core.tenancy import current_code, current_tenant
 from app.services import pii
 from app.services.legacy_fonts import kruti_to_unicode, looks_like_krutidev
 from app.services.llm import LLMError, complete_json
@@ -54,7 +55,7 @@ OLD_EPIC = re.compile(r'^[A-Z]{2}/\d{1,3}/\d{1,4}/\d{1,7}$')
 # ------------------------------------------------------------------ the PDF
 
 def documents_dir() -> Path:
-    path = Path(get_settings().documents_dir).resolve()
+    path = current_tenant().documents_dir.resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -377,6 +378,43 @@ def _merge_voters(found: dict[int, dict], unnumbered: list[dict], items: list[di
             found[r['serial']] = r
 
 
+VOTER_FIELDS = ('serial', 'epic', 'name', 'relation', 'relationLabel', 'relativeName', 'houseNo', 'age', 'gender')
+
+
+def split_box_pairs(records: list[dict]) -> list[tuple[int, int]]:
+    """One page's voters, in reading order: boxes the strip cut went through come back as two halves, the top with
+    the serial and EPIC but no name, the bottom with the name, relative, age and gender but no serial. When a page
+    has as many top halves as bottom halves they belong together in order (left to right, strip by strip).
+    Returns (top, bottom) index pairs; none when the halves do not add up."""
+    heads = [i for i, r in enumerate(records)
+             if r.get('partial') and r.get('serial') is not None and not r.get('name')]
+    tails = [i for i, r in enumerate(records) if r.get('partial') and r.get('serial') is None and r.get('name')]
+    return list(zip(heads, tails)) if heads and len(heads) == len(tails) else []
+
+
+def merge_halves(head: dict, tail: dict) -> dict:
+    """One voter from the two halves of a box: serial and EPIC from the top, anything else from whichever half has
+    it."""
+    joined = dict(tail)
+    for key in VOTER_FIELDS:
+        first, second = (head, tail) if key in ('serial', 'epic') else (tail, head)
+        joined[key] = first.get(key) if first.get(key) not in (None, '') else second.get(key)
+    joined['deleted'] = bool(head.get('deleted') or tail.get('deleted'))
+    joined['partial'] = False
+    joined['joined'] = True
+    return joined
+
+
+def join_split_boxes(records: list[dict]) -> tuple[list[dict], int]:
+    """The page's voters with each split box joined into one voter (in the top half's place)."""
+    pairs = split_box_pairs(records)
+    out = list(records)
+    for h, t in pairs:
+        out[h] = merge_halves(records[h], records[t])
+    drop = {t for _, t in pairs}
+    return [r for i, r in enumerate(out) if i not in drop], len(pairs)
+
+
 COMPARED = {'VOTER_ROLL': ('epic', 'name', 'relativeName', 'houseNo', 'age', 'gender'),
             'FORM20': ('votes', 'totalValid', 'rejected', 'nota', 'total')}
 
@@ -422,7 +460,7 @@ async def read_page(doc_type: str, page: pymupdf.Page, route: str, text: str | N
                     result.header[key] = value
             if a.get('totals'):
                 result.header['totals'] = {k: _int(v) for k, v in a['totals'].items()}
-        records = [found[k] for k in sorted(found)] + unnumbered
+        records, _ = join_split_boxes([found[k] for k in sorted(found)] + unnumbered)
         if second is not None:
             again, _ = {}, []
             for a in second:
@@ -522,11 +560,50 @@ def load_records(batch_id: int, doc_type: str) -> list[dict]:
 
 # ------------------------------------------------------------------ checks over the whole document
 
+def _join_stored(batch_id: int) -> int:
+    """Joins split boxes in a roll read before join_split_boxes existed: the top half's record becomes the whole
+    voter, the bottom half's record goes. Records a person corrected or left out stay as they are; a half only
+    accepted as read (unchanged, still cut off) is joined all the same, since half a voter cannot be saved.
+    Returns how many voters were joined."""
+    records = [r for r in load_records(batch_id, 'VOTER_ROLL') if r['status'] != 'SKIP' and (
+        not r['edited_by'] or (r['status'] == 'OK' and r['data'].get('partial')))]
+    by_page: dict[int, list[dict]] = {}
+    for r in records:
+        by_page.setdefault(r['page_no'], []).append(r)
+    total = 0
+    with transaction() as cur:
+        for page_records in by_page.values():
+            for h, t in split_box_pairs([r['data'] for r in page_records]):
+                head, tail = page_records[h], page_records[t]
+                # The joined voter is a new reading: checked again, not carrying a decision made on half of it
+                cur.execute('UPDATE dbo.doc_record SET data = ?, edited_by = NULL, edited_at = NULL WHERE record_id = ?',
+                            seal('VOTER_ROLL', merge_halves(head['data'], tail['data'])), head['record_id'])
+                cur.execute('DELETE FROM dbo.doc_record WHERE record_id = ?', tail['record_id'])
+                total += 1
+    if total:
+        log.info('document %s: %s split voter boxes joined', batch_id, total)
+    return total
+
+
+def page_sections(pages: list[dict]) -> dict[int, str | None]:
+    """The section printed on each page; a page without one continues the section of the page before it."""
+    out: dict[int, str | None] = {}
+    current = None
+    for p in sorted(pages, key=lambda p: p['page_no']):
+        header = json.loads(p['header']) if p.get('header') else {}
+        if p.get('kind') == 'DATA' and header.get('section'):
+            current = header['section']
+        out[p['page_no']] = current
+    return out
+
+
 def check_batch(batch_id: int) -> dict:
     """Problems that only show across pages (repeated or missing serials, totals), written to each record and
     summed up in doc_batch.summary. Records a person already corrected keep their status."""
     batch = query_one('SELECT doc_type, election_id FROM dbo.doc_batch WHERE batch_id = ?', batch_id)
     doc_type = batch['doc_type']
+    if doc_type == 'VOTER_ROLL':
+        _join_stored(batch_id)  # halves of split boxes become whole voters before the checks
     records = load_records(batch_id, doc_type)
     pages = query('SELECT page_no, status, kind, header FROM dbo.doc_page WHERE batch_id = ? ORDER BY page_no',
                   batch_id)
@@ -581,6 +658,11 @@ def check_batch(batch_id: int) -> dict:
               else 'not read: enter it before saving')
         sections = [h['section'] for h in headers if h.get('section')]
         summary['section'] = Counter(sections).most_common(1)[0][0] if sections else None
+        # Voters per section (from the section printed on each voter's page), as they will be saved
+        by_page = page_sections(pages)
+        per_section = Counter(by_page.get(r['page_no']) or summary['section'] for r in voters)
+        summary['sections'] = [{'name': name, 'voters': n} for name, n in per_section.most_common() if name]
+        summary['joined'] = sum(1 for r in live if r['data'].get('joined'))
 
     elif doc_type == 'FORM20':
         lists = Counter(tuple(h['candidates']) for h in headers if h.get('candidates'))
@@ -663,19 +745,19 @@ def suggest_mapping(election_id: int, sums: list[int]) -> list[dict]:
 
 # ------------------------------------------------------------------ reading a whole document
 
-_running: set[int] = set()
+_running: set[tuple[str, int]] = set()  # (office code, batch): batch numbers repeat between offices
 
 
 def is_running(batch_id: int) -> bool:
-    return batch_id in _running
+    return (current_code(), batch_id) in _running
 
 
 async def read_batch(batch_id: int, pages: list[int] | None = None) -> None:
     """Read the batch's pending (or the given) pages, a few at a time, then run the document checks.
     Runs in the API process; stops between pages when the batch status is set to STOPPED."""
-    if batch_id in _running:
+    if (current_code(), batch_id) in _running:
         return
-    _running.add(batch_id)
+    _running.add((current_code(), batch_id))
     try:
         batch = await asyncio.to_thread(query_one, 'SELECT * FROM dbo.doc_batch WHERE batch_id = ?', batch_id)
         doc_type, double_check = batch['doc_type'], bool(batch['double_check'])
@@ -715,7 +797,7 @@ async def read_batch(batch_id: int, pages: list[int] | None = None) -> None:
         log.exception('document %s failed', batch_id)
         await asyncio.to_thread(_finish, batch_id, str(error))
     finally:
-        _running.discard(batch_id)
+        _running.discard((current_code(), batch_id))
 
 
 def _finish(batch_id: int, error: str | None = None) -> None:
@@ -726,9 +808,13 @@ def _finish(batch_id: int, error: str | None = None) -> None:
 
 
 def recover_interrupted() -> None:
-    """At start-up: batches left READING by a stopped server can be resumed by the user."""
-    try:
-        with transaction() as cur:
-            cur.execute("UPDATE dbo.doc_batch SET status = 'STOPPED' WHERE status = 'READING'")
-    except Exception:  # database not reachable yet: nothing to recover
-        log.warning('could not check for interrupted document batches')
+    """At start-up, for every office: batches left READING by a stopped server can be resumed by the user."""
+    def one() -> None:
+        try:
+            with transaction() as cur:
+                cur.execute("UPDATE dbo.doc_batch SET status = 'STOPPED' WHERE status = 'READING'")
+        except Exception:  # database not reachable yet: nothing to recover
+            log.warning('could not check for interrupted document batches of office %s', current_code())
+
+    from app.core.tenancy import for_each_tenant
+    for_each_tenant(one, 'document recovery')

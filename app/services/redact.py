@@ -16,6 +16,7 @@ import time
 from collections import Counter
 
 from app.core.db import query
+from app.core.tenancy import current_code
 
 _DEVANAGARI = str.maketrans('०१२३४५६७८९', '0123456789')
 _D = r'[0-9०-९]'
@@ -26,20 +27,21 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ('PAN', re.compile(r'\b[A-Z]{5}[0-9]{4}[A-Z]\b')),
 ]
 
-_names: list[str] = []
-_names_loaded = 0.0
+# Per office: {office code: (loaded at, names)}
+_names: dict[str, tuple[float, list[str]]] = {}
 _NAMES_TTL = 300
 
 
 def _citizen_names() -> list[str]:
-    """Distinct citizen names from complaints, longest first (refreshed every 5 minutes)."""
-    global _names, _names_loaded
-    if time.monotonic() - _names_loaded > _NAMES_TTL:
+    """Distinct citizen names from the office's complaints, longest first (refreshed every 5 minutes)."""
+    code = current_code()
+    loaded, names = _names.get(code, (0.0, []))
+    if time.monotonic() - loaded > _NAMES_TTL:
         rows = query("""SELECT DISTINCT LTRIM(RTRIM(citizen_name)) AS n FROM dbo.complaint
                         WHERE citizen_name IS NOT NULL AND LEN(LTRIM(RTRIM(citizen_name))) >= 5""")
-        _names = sorted({r['n'] for r in rows}, key=len, reverse=True)
-        _names_loaded = time.monotonic()
-    return _names
+        names = sorted({r['n'] for r in rows}, key=len, reverse=True)
+        _names[code] = (time.monotonic(), names)
+    return names
 
 
 def redact(text: str) -> tuple[str, Counter]:

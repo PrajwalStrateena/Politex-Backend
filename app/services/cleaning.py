@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 
 from app.core.db import query
+from app.core.tenancy import current_code
 
 DEVANAGARI_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
 _INVISIBLE = dict.fromkeys(map(ord, '​﻿­'), None)
@@ -29,7 +30,8 @@ _CACHE_SECONDS = 300
 _cache: dict[str, tuple[float, object]] = {}
 
 
-def _cached(key: str, load):
+def _cached(name: str, load):
+    key = f'{current_code()}:{name}'  # masters differ between offices
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < _CACHE_SECONDS:
         return hit[1]

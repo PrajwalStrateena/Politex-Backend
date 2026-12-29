@@ -11,6 +11,7 @@ GET    /documents, /documents/{id}        history; one document with its pages a
 GET    /documents/{id}/records            the records found (filter: check / all), page by page
 GET    /documents/{id}/pages/{n}/image    the page as a picture, to compare with the records
 PATCH  /documents/{id}/records/{rid}      correct a record, accept it as it is, or leave it out
+POST   /documents/{id}/records/accept-all accept every record still to check as read (not those without a serial or name)
 POST   /documents/{id}/check              run the checks over the whole document again
 POST   /documents/{id}/save               voter roll to campaign.elector, Form 20 to dbo.booth_result
 GET    /documents/{id}/export             Excel file of the records
@@ -24,6 +25,7 @@ Rules:
 """
 
 import asyncio
+import contextvars
 import io
 import json
 import uuid
@@ -205,7 +207,8 @@ def _prepare_read(batch_id: int, request: Request, body: ReadIn, user: CurrentUs
         audit('AI', 'doc_batch', str(batch_id), user.code, request,
               f"read {row['docType']} " + (f'pages {pages}' if pages else 'all unread pages') +
               f" by {p.name} ({p.model}, {'on this computer' if p.private else 'cloud'})", cur=cur)
-    _loop.call_soon_threadsafe(_start, batch_id, pages)
+    # The reading task works for this request's office: run it in a copy of this thread's context
+    _loop.call_soon_threadsafe(_start, batch_id, pages, context=contextvars.copy_context())
     return detail(batch_id, user)
 
 
@@ -359,6 +362,36 @@ def edit_record(batch_id: int, record_id: int, body: RecordIn,
     return {'id': record_id, 'data': data, 'problems': problems, 'status': status}
 
 
+# Problems "accept all" cannot settle: such a record could not be saved, so a person must correct it or leave it out
+_BLOCKING = ('Serial number missing', 'Name missing')
+
+
+@router.post('/{batch_id}/records/accept-all')
+def accept_all(batch_id: int, request: Request, user: CurrentUser = Depends(require('documents.read'))) -> dict:
+    """Every record still to check is accepted as read, in one go (the problems stay on each record for the
+    record). Records without a serial or a name, or with a serial or EPIC read twice, stay to check: they could not
+    be saved as they are."""
+    row = _batch(batch_id, user)
+    _editable(row)
+    rows = query("SELECT record_id, problems FROM dbo.doc_record WHERE batch_id = ? AND status = 'CHECK'", batch_id)
+    accept, left = [], 0
+    for r in rows:
+        problems = json.loads(r['problems']) if r['problems'] else []
+        if any(p in _BLOCKING or ' appears ' in p for p in problems):
+            left += 1
+        else:
+            accept.append(r['record_id'])
+    with transaction() as cur:
+        for chunk in (accept[i:i + 500] for i in range(0, len(accept), 500)):
+            cur.execute(f"""UPDATE dbo.doc_record SET status = 'OK', edited_by = ?, edited_at = SYSUTCDATETIME()
+                            WHERE batch_id = ? AND status = 'CHECK' AND record_id IN ({','.join('?' * len(chunk))})""",
+                        user.code, batch_id, *chunk)
+        audit('UPDATE', 'doc_batch', str(batch_id), user.code, request,
+              f'accepted {len(accept)} records as read in one go; {left} left to check', cur=cur)
+    doc_reader.check_batch(batch_id)
+    return {**detail(batch_id, user), 'accepted': len(accept), 'left': left}
+
+
 class ElectionIn(BaseModel):
     electionId: int
 
@@ -438,6 +471,11 @@ def _save_voters(row: dict, recs: list[dict], body: SaveIn, summary: dict) -> in
         raise invalid('Enter the part number from the PDF before saving' +
                       (f' (it was read as {read_as}; check it).' if read_as else '.'))
     ac = query_one('SELECT TOP 1 ac_number FROM dbo.constituency WHERE active = 1 ORDER BY ac_number')
+    # Each voter in the section printed on their own page (a part covers several sections)
+    sections = doc_reader.page_sections(query('SELECT page_no, kind, header FROM dbo.doc_page WHERE batch_id = ?',
+                                              row['id']))
+    for r in recs:
+        r['data']['section'] = sections.get(r['page_no']) or summary.get('section')
     voters = [r['data'] for r in recs if not r['data'].get('deleted')]
     serials = [v['serial'] for v in voters]
     if None in serials:
@@ -454,7 +492,7 @@ def _save_voters(row: dict, recs: list[dict], body: SaveIn, summary: dict) -> in
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         [(ac['ac_number'], part_no, v['serial'], v['epic'], v['name'][:150], v['relation'],
                           (v['relativeName'] or '')[:150] or None, (v['houseNo'] or '')[:40] or None, v['age'],
-                          v['gender'], (summary.get('section') or '')[:200] or None, row['id']) for v in voters])
+                          v['gender'], (v['section'] or '')[:200] or None, row['id']) for v in voters])
     return len(voters)
 
 

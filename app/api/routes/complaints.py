@@ -34,15 +34,18 @@ from pydantic import BaseModel, Field, field_validator
 from app.core.auth import CurrentUser, audit, current_user, require
 from app.core.config import get_settings
 from app.core.db import query, query_one, rows_of, sql_error_number, transaction
+from app.core.tenancy import current_tenant
 from app.core.errors import ApiProblem, invalid, not_found
 from app.services import pii
+from app.services import processors
 from app.services.language import detect_language
 
 router = APIRouter(prefix='/complaints', tags=['complaints'])
 
 IST = timezone(timedelta(hours=5, minutes=30))
-ConsentBasis = Literal['CONSENT', 'VERBAL_CONSENT', 'NO_PERSONAL_DATA']
+ConsentBasis = Literal['CONSENT', 'VERBAL_CONSENT', 'NO_PERSONAL_DATA', 'OFFICE_DEFAULT']
 CONSENT_OPTIONS = [
+    {'value': 'OFFICE_DEFAULT', 'label': 'Consent taken by default (office policy)'},
     {'value': 'CONSENT', 'label': 'Citizen read the notice and agreed'},
     {'value': 'VERBAL_CONSENT', 'label': 'Notice read out; citizen agreed verbally'},
     {'value': 'NO_PERSONAL_DATA', 'label': 'No personal details recorded (anonymous)'},
@@ -83,12 +86,17 @@ class ComplaintIn(BaseModel):
     citizenAddress: str | None = Field(default=None, max_length=300)
     description: str = Field(min_length=10, max_length=2000)
     receivedAt: datetime | None = None
-    # Not asked on the register form (office decision, 17 Dec 2026); kept for complaints that record it
+    # Consent to handle the complaint (P01): required when a name, mobile or address is recorded. The two opt-ins
+    # are separate and optional: status updates by SMS / WhatsApp, and news from the MLA office.
     consentBasis: ConsentBasis | None = None
+    consentUpdates: bool | None = None
+    consentNewsletter: bool | None = None
     assignedUser: str | None = None
     assignedCadre: str | None = None
     deptReferenceNo: str | None = Field(default=None, max_length=60)
     force: bool = False
+    # The AI triage suggestion the form used, if any: its outcome is recorded when the complaint is saved (P04)
+    aiSuggestionId: int | None = None
 
     @field_validator('description')
     @classmethod
@@ -114,6 +122,9 @@ class ComplaintPatch(BaseModel):
     assignedUser: str | None = None
     assignedCadre: str | None = None
     deptReferenceNo: str | None = Field(default=None, max_length=60)
+    # A citizen can change their mind about updates and news at any time
+    consentUpdates: bool | None = None
+    consentNewsletter: bool | None = None
 
 
 class StatusChange(BaseModel):
@@ -208,6 +219,8 @@ def meta() -> dict:
         'sources': sources,
         'categories': categories,
         'consentOptions': CONSENT_OPTIONS,
+        # Who processes citizens' data for the office, shown with the notice (P03)
+        'processors': processors.public_list(),
         'notice': {
             'version': settings.get('privacy_notice_version'),
             'mr': settings.get('privacy_notice_mr'),
@@ -322,6 +335,7 @@ def _detail(ticket: str) -> dict:
                    c.location_text AS locationText, c.language_code AS language,
                    c.dept_reference_no AS deptReferenceNo, c.consent_basis AS consentBasis,
                    c.consent_at AS consentAt, c.notice_version AS noticeVersion,
+                   c.consent_updates AS consentUpdates, c.consent_newsletter AS consentNewsletter,
                    c.description AS description, c.description_clean AS descriptionClean,
                    c.resolved_at AS resolvedAt, c.closed_at AS closedAt, c.resolution_remarks AS resolutionRemarks,
                    c.created_at AS createdAt, sc.name_en AS sourceName
@@ -397,10 +411,22 @@ def create_complaint(body: ComplaintIn, request: Request,
     priority = data['priorityId'] or category['p']
     mobile = _clean_mobile(data['citizenMobile'])
 
-    if data['consentBasis'] == 'NO_PERSONAL_DATA' and (data['citizenName'] or mobile or data['citizenAddress']):
+    personal = bool(data['citizenName'] or mobile or data['citizenAddress'])
+    if data['consentBasis'] == 'NO_PERSONAL_DATA' and personal:
         raise invalid('Anonymous complaints cannot store a name, mobile number or address. '
                       'Clear them, or record the citizen\'s consent.',
                       [{'field': 'consentBasis', 'message': 'Conflicts with personal details'}])
+    # The citizen's name and mobile are required: a resolved complaint goes to Super Data, which is for calling
+    # the people helped. Consent is taken by default (office decision, 28 Dec 2026; migration 031): recorded as
+    # OFFICE_DEFAULT with updates and office news on, unless another client sends a consent of its own.
+    missing = [{'field': f, 'message': 'Required'} for f, v in (('citizenName', data['citizenName']),
+                                                                ('citizenMobile', mobile)) if not v]
+    if missing:
+        raise invalid("Enter the citizen's name and 10-digit mobile number", missing)
+    data['consentBasis'] = data['consentBasis'] or 'OFFICE_DEFAULT'
+    for key in ('consentUpdates', 'consentNewsletter'):
+        if data[key] is None:
+            data[key] = True
 
     received = _utc(data['receivedAt'])
     if received > _utc(None) + timedelta(minutes=5):
@@ -429,9 +455,10 @@ def create_complaint(body: ComplaintIn, request: Request,
                INSERT INTO dbo.complaint (category_code, department_code, priority_code, geo_code, location_text,
                  source_channel, language_code, citizen_name, citizen_mobile, citizen_mobile_hash,
                  citizen_mobile_last4, citizen_address, description, received_at, assigned_user, assigned_cadre,
-                 dept_reference_no, consent_basis, consent_at, notice_version, dedupe_hash, created_by)
+                 dept_reference_no, consent_basis, consent_at, notice_version, consent_updates, consent_newsletter,
+                 consent_taken_by, dedupe_hash, created_by)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       CASE WHEN ? IS NULL THEN NULL ELSE SYSUTCDATETIME() END, ?, ?, ?);
+                       CASE WHEN ? IS NULL THEN NULL ELSE SYSUTCDATETIME() END, ?, ?, ?, ?, ?, ?);
                SELECT ticket_no AS ticketNo, complaint_id AS id FROM dbo.complaint
                WHERE complaint_id = SCOPE_IDENTITY();""",
             data['categoryId'], department, priority, data['geoId'], data['locationText'], data['sourceChannel'],
@@ -439,6 +466,7 @@ def create_complaint(body: ComplaintIn, request: Request,
             pii.encrypt(data['citizenAddress']), data['description'],
             received, data['assignedUser'], data['assignedCadre'], data['deptReferenceNo'], data['consentBasis'],
             data['consentBasis'], notice['v'] if notice and data['consentBasis'] else None,
+            data['consentUpdates'], data['consentNewsletter'], user.code if data['consentBasis'] else None,
             pii.dedupe_hash(mobile, data['categoryId'], clean), user.code,
         )
         while cur.description is None:
@@ -451,6 +479,9 @@ def create_complaint(body: ComplaintIn, request: Request,
                         "VALUES (?, 'ASSIGNED', ?, ?, ?)", saved['id'], f'Assigned to {who}', received, user.code)
         audit('INSERT', 'complaint', saved['ticketNo'], user.code, request, f'Registered ({data["sourceChannel"]})',
               cur=cur)
+        if data['aiSuggestionId']:
+            from app.services.ai_suggestions import settle_triage
+            settle_triage(cur, data['aiSuggestionId'], saved['ticketNo'], data['categoryId'], priority, user, request)
     return _detail(saved['ticketNo'])
 
 
@@ -462,12 +493,14 @@ _PATCH_COLUMNS = {
     'languageCode': 'language_code', 'citizenName': 'citizen_name', 'citizenMobile': 'citizen_mobile',
     'citizenAddress': 'citizen_address', 'description': 'description', 'receivedAt': 'received_at',
     'assignedUser': 'assigned_user', 'assignedCadre': 'assigned_cadre', 'deptReferenceNo': 'dept_reference_no',
+    'consentUpdates': 'consent_updates', 'consentNewsletter': 'consent_newsletter',
 }
 _LABELS = {
     'categoryId': 'category', 'departmentId': 'office', 'priorityId': 'priority', 'geoId': 'village/ward',
     'locationText': 'place as written', 'sourceChannel': 'source', 'languageCode': 'language',
     'citizenName': 'citizen name', 'citizenMobile': 'mobile', 'citizenAddress': 'address',
     'description': 'complaint text', 'receivedAt': 'date received', 'deptReferenceNo': 'office reference no.',
+    'consentUpdates': 'consent to updates', 'consentNewsletter': 'consent to news',
 }
 
 
@@ -496,9 +529,14 @@ def update_complaint(ticket: str, body: ComplaintPatch, request: Request,
     _check_refs(changes)
     if 'geoId' in changes and not _in_scope(user, changes['geoId']):
         raise ApiProblem(403, 'FORBIDDEN', 'This village or ward is outside your area.')
-    if current['consent_basis'] == 'NO_PERSONAL_DATA' and any(
-            changes.get(k) for k in ('citizenName', 'citizenMobile', 'citizenAddress')):
-        raise invalid('This complaint was recorded as anonymous, so it cannot store personal details.')
+    # Name and mobile cannot be removed: resolved complaints go to Super Data for calls
+    cleared = [{'field': k, 'message': 'Required'} for k in ('citizenName', 'citizenMobile')
+               if k in changes and not changes[k]]
+    if cleared:
+        raise invalid("The citizen's name and mobile number cannot be left empty", cleared)
+    if current['consent_basis'] in (None, 'NO_PERSONAL_DATA') and any(
+            changes.get(k) for k in ('consentUpdates', 'consentNewsletter')):
+        raise invalid("Record the citizen's consent to handle the complaint before their consent to updates or news.")
 
     changed = {k: v for k, v in changes.items() if current[_PATCH_COLUMNS[k]] != v}
     if not changed:
@@ -525,9 +563,9 @@ def update_complaint(ticket: str, body: ComplaintPatch, request: Request,
                            FROM dbo.complaint c JOIN dbo.priority p ON p.code = c.priority_code
                            WHERE c.complaint_id = ?""", complaint_id)
         if 'assignedUser' in changed or 'assignedCadre' in changed:
-            user = changed.get('assignedUser', current['assigned_user'])
+            assignee = changed.get('assignedUser', current['assigned_user'])
             cadre = changed.get('assignedCadre', current['assigned_cadre'])
-            who = ' and '.join(n for n in (_display_name('app_user', user), _display_name('cadre', cadre)) if n)
+            who = ' and '.join(n for n in (_display_name('app_user', assignee), _display_name('cadre', cadre)) if n)
             cur.execute("INSERT INTO dbo.complaint_event (complaint_id, event_type, note, created_by) "
                         "VALUES (?, 'ASSIGNED', ?, ?)", complaint_id, f'Assigned to {who}' if who else 'Unassigned',
                         user.code)
@@ -589,7 +627,7 @@ def add_event(ticket: str, body: EventIn, request: Request,
 # ------------------------------------------------------------------ attachments
 
 def _storage() -> Path:
-    path = Path(get_settings().attachments_dir).resolve()
+    path = current_tenant().attachments_dir.resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
 

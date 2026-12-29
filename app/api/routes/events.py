@@ -104,6 +104,10 @@ def _checked(body: EventIn, user: CurrentUser, keep_mobile_of: int | None = None
         saved = query_one('SELECT inviter_mobile AS m, mobile_hash AS h, mobile_last4 AS l FROM dbo.event '
                           'WHERE event_id = ?', keep_mobile_of)
         mobile_cols = (saved['m'], saved['h'], saved['l'])
+    # Whoever invited the MLA goes to Super Data, which is for calling them: name and mobile together
+    if body.inviterName and mobile_cols[0] is None:
+        raise invalid("Enter the inviter's 10-digit mobile number",
+                      [{'field': 'inviterMobile', 'message': 'Required with the inviter'}])
     if not body.title:
         type_name = query_one('SELECT name_en AS n FROM dbo.event_type WHERE code = ?', body.type)['n']
         body.title = f'{type_name} – {body.inviterName}' if body.inviterName else type_name

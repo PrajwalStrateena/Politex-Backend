@@ -5,8 +5,10 @@ Encryption of citizen contact details (mobile numbers and addresses) before they
   A copy of the database or a backup on its own shows no numbers or addresses.
 - mobile_hash: keyed HMAC-SHA256 of a cleaned 10-digit number. Same number, same hash, so duplicate checks and
   search by full number still work; without the key the hash cannot be reversed by trying every number.
-- The key: PII_KEY in .env (base64, 32 bytes), else storage/pii.key, created on first use. Keep it out of the
-  database backups and back it up separately: without it the numbers cannot be read again.
+- The key: one per office (app.core.tenancy): its key file (secrets/tenants/<CODE>/pii.key), created on first
+  use; a single-office installation uses PII_KEY in .env, else secrets/pii.key. Keep keys out of the database
+  backups and back them up separately: without its key an office's numbers cannot be read again. One office's
+  key opens nothing of another's.
 
 Values without the 'e1:' prefix are returned as they are (rows saved before encryption; `python -m app.cli
 encrypt-pii` encrypts them).
@@ -18,24 +20,28 @@ import hmac
 import json
 import logging
 import os
-from functools import lru_cache
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.core.config import get_settings
+from app.core.tenancy import current_tenant
 
 log = logging.getLogger('politex.pii')
 PREFIX = 'e1:'
 
 
-@lru_cache
+_keys: dict[str, bytes] = {}
+
+
 def _key() -> bytes:
-    settings = get_settings()
-    if settings.pii_key:
-        key = base64.b64decode(settings.pii_key)
+    tenant = current_tenant()
+    cached = _keys.get(tenant.code)
+    if cached is not None:
+        return cached
+    if tenant.key_value:
+        key = base64.b64decode(tenant.key_value)
     else:
-        path = Path(settings.pii_key_file)
+        path = Path(tenant.key_file)
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(base64.b64encode(os.urandom(32)).decode())
@@ -43,7 +49,8 @@ def _key() -> bytes:
                         'from the database: without it the numbers cannot be read.', path.resolve())
         key = base64.b64decode(path.read_text().strip())
     if len(key) != 32:
-        raise RuntimeError('PII_KEY must be 32 bytes, base64-encoded')
+        raise RuntimeError(f'The encryption key of office {tenant.code} must be 32 bytes, base64-encoded')
+    _keys[tenant.code] = key
     return key
 
 

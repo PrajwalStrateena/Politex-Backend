@@ -4,6 +4,7 @@ Reference lists the web app needs before it draws anything, read from the databa
 GET /api/reference          signed-in: geography levels and which may sit under which, permissions, cadre
                             designations, and the constituency (name, number, Lok Sabha seat, map centre)
 GET /api/public/profile     no sign-in: the constituency's public name and size, for the sign-in page
+GET /api/public/processors  no sign-in: who processes citizens' data for the office and where (P03)
 """
 
 from fastapi import APIRouter, Depends
@@ -42,6 +43,13 @@ def public_profile() -> dict:
         return {'name': None}
     return {k: p[k] for k in ('acNumber', 'name', 'nameMr', 'district', 'state', 'lokSabha', 'villages',
                               'councils')}
+
+
+@router.get('/public/processors')
+def public_processors() -> dict:
+    """What a citizen is told: the companies that help run the system, for what, and where."""
+    from app.services import processors
+    return {'items': processors.public_list()}
 
 
 @router.get('/reference')

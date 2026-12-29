@@ -8,6 +8,8 @@ POST /api/privacy/erase           remove a citizen's details from those complain
 POST /api/privacy/retention/run   apply the retention period now (it also runs every day)
 
 GET  /api/privacy/contact         the privacy contact, for every signed-in user (shown in the app)
+GET  /api/privacy/processors      who processes citizens' data, where, and the contract status (P03)
+PUT  /api/privacy/processors      the office's own entries and the contract status of each (audited)
 """
 
 from fastapi import APIRouter, Depends, Request
@@ -17,7 +19,7 @@ from app.api.routes.complaints import _complaint_id, pii_mobile
 from app.core.auth import CurrentUser, audit, current_user, require
 from app.core.db import query, transaction
 from app.core.errors import invalid, not_found
-from app.services import pii, privacy
+from app.services import pii, privacy, processors
 
 router = APIRouter(prefix='/privacy', tags=['privacy'])
 
@@ -120,3 +122,24 @@ def erase(body: EraseIn, request: Request, user: CurrentUser = Depends(require('
 @router.post('/retention/run')
 def retention_run(request: Request, user: CurrentUser = Depends(require('users.manage'))) -> dict:
     return privacy.run_retention(user.code, request)
+
+
+@router.get('/processors')
+def get_processors(user: CurrentUser = Depends(require('users.manage'))) -> list[dict]:
+    return processors.full_list()
+
+
+class ProcessorsIn(BaseModel):
+    items: list[processors.Processor] = Field(max_length=50)
+
+
+@router.put('/processors')
+def put_processors(body: ProcessorsIn, request: Request,
+                   user: CurrentUser = Depends(require('users.manage'))) -> list[dict]:
+    names = [p.name.strip().lower() for p in body.items]
+    if len(set(names)) != len(names):
+        raise invalid('Each processor can be listed once.')
+    saved = processors.save(body.items)
+    audit('UPDATE', 'app_setting', 'data_processors', user.code, request,
+          f'{len(body.items)} entries; contracts pending: {", ".join(processors.pending_contracts()) or "none"}')
+    return saved

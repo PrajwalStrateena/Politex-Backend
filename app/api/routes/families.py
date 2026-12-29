@@ -47,9 +47,12 @@ Kind = Literal['household', 'single', 'large', 'block']
 _KIND_CASE = 'CASE ' + ' '.join(f"WHEN f.members BETWEEN {lo} AND {hi} THEN '{k}'" for k, lo, hi in KINDS) + \
     " ELSE 'unknown' END"
 
-_FROM = """FROM campaign.family f
+# The office's assembly constituency (dbo.constituency): its villages, circles and polling stations
+_AC = '(SELECT TOP 1 ac_number FROM dbo.constituency WHERE active = 1 ORDER BY ac_number)'
+
+_FROM = f"""FROM campaign.family f
            LEFT JOIN dbo.geo_node g ON g.code = f.geo_code
-           LEFT JOIN dbo.ac_village av ON av.geo_code = f.geo_code AND av.ac_no = 217"""
+           LEFT JOIN dbo.ac_village av ON av.geo_code = f.geo_code AND av.ac_no = {_AC}"""
 
 _COUNTS = """COUNT(*) AS families, ISNULL(SUM(f.members), 0) AS people, ISNULL(SUM(f.male), 0) AS male,
              ISNULL(SUM(f.female), 0) AS female,
@@ -111,7 +114,7 @@ def summary(user: CurrentUser = Depends(require('campaign.view'))) -> dict:
     circles = query(f"""SELECT c.code, c.name_en AS name, c.name_mr AS nameMr, c.colour, {_COUNTS},
                                COUNT(DISTINCT f.geo_code) AS villages
                         FROM dbo.revenue_circle c
-                        LEFT JOIN dbo.ac_village av ON av.circle_code = c.code AND av.ac_no = 217
+                        LEFT JOIN dbo.ac_village av ON av.circle_code = c.code AND av.ac_no = {_AC}
                         LEFT JOIN campaign.family f ON f.geo_code = av.geo_code
                         GROUP BY c.code, c.name_en, c.name_mr, c.colour, c.sort_order ORDER BY c.sort_order""")
     villages = query(f"""SELECT f.geo_code AS code, g.name_en AS name, g.name_mr AS nameMr, av.circle_code AS circle,

@@ -18,8 +18,8 @@ import re
 from pathlib import Path
 
 from app.core.auth import audit
-from app.core.config import get_settings
 from app.core.db import query, query_one, transaction
+from app.core.tenancy import current_tenant
 from app.services import pii
 from app.services.redact import _PATTERNS
 
@@ -43,7 +43,7 @@ def _scrub(text: str | None, name: str | None) -> str | None:
 
 def anonymise(complaint_ids: list[int], reason: str, user_code: str | None, cur) -> int:
     """Removes citizen details from these complaints inside the caller's transaction. Returns how many changed."""
-    root = Path(get_settings().attachments_dir).resolve()
+    root = current_tenant().attachments_dir.resolve()
     done = 0
     for complaint_id in complaint_ids:
         cur.execute('SELECT citizen_name, description, description_clean, anonymised_at FROM dbo.complaint '

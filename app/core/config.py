@@ -40,11 +40,27 @@ class Settings(BaseSettings):
 
     # SQL Server (db/politex_schema_and_seed.sql). Windows login unless db_user is set.
     db_server: str = 'localhost'
+    # The office's database when CATALOG_DB is empty (one installation, one constituency)
     db_name: str = 'Politex'
     db_driver: str = 'ODBC Driver 18 for SQL Server'
     db_user: str = ''
     db_password: str = ''
     db_trust_server_certificate: bool = True
+
+    # Several offices on one installation (app/core/tenancy.py). Each politician's office (a tenant) has its own
+    # database, files and encryption key; CATALOG_DB lists them. Empty: one office, the database DB_NAME.
+    catalog_db: str = ''
+    # Offices are found by web address: a hostname listed for the office in the catalog, or <code>.<base domain>
+    # (sangamner.politex.in). DEFAULT_TENANT serves any other address (one office per server, development).
+    tenant_base_domain: str = ''
+    default_tenant: str = ''
+    # Development only: choose the office with the X-Politex-Tenant header (sessions stay per office database)
+    allow_tenant_header: bool = False
+    # Per-office folders: <root>/<CODE>/attachments, /documents, and <secrets root>/<CODE>/pii.key
+    tenant_storage_root: str = 'storage/tenants'
+    tenant_secrets_root: str = 'secrets/tenants'
+    # New office databases are created with this collation (Marathi and Hindi text as UTF-8)
+    tenant_db_collation: str = 'Latin1_General_100_CI_AS_SC_UTF8'
 
     # Sign-in. Set COOKIE_SECURE=true once the app is served over HTTPS.
     session_hours: int = 12
@@ -68,6 +84,10 @@ class Settings(BaseSettings):
 
     llm_timeout_seconds: float = 60
     llm_max_tokens: int = 2048
+    # How much a cloud model may "think" before answering (low, medium, high; empty: the model's default). The
+    # current Gemini Flash thinks by default and can spend a short reply's whole token allowance on it, leaving the
+    # answer cut off; "low" keeps answers whole, quick and cheap. Local models always get none.
+    llm_reasoning_effort: str = 'low'
     # A model on this machine without a graphics card is slow, above all the first call that loads it
     llm_local_timeout_seconds: float = 180
     # Complaint text and citizen details go only to private (local) models unless this is true, e.g. once a
@@ -95,13 +115,21 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(',') if origin.strip()]
 
     @property
-    def db_connection_string(self) -> str:
+    def multi_tenant(self) -> bool:
+        return bool(self.catalog_db.strip())
+
+    def connection_string(self, database: str) -> str:
         auth = f'UID={self.db_user};PWD={self.db_password}' if self.db_user else 'Trusted_Connection=yes'
         trust = 'yes' if self.db_trust_server_certificate else 'no'
         return (
-            f'DRIVER={{{self.db_driver}}};SERVER={self.db_server};DATABASE={self.db_name};'
+            f'DRIVER={{{self.db_driver}}};SERVER={self.db_server};DATABASE={database};'
             f'{auth};TrustServerCertificate={trust};Encrypt=yes'
         )
+
+    @property
+    def db_connection_string(self) -> str:
+        """The single-office database (DB_NAME). With a catalog, app.core.db connects to the current office's."""
+        return self.connection_string(self.db_name)
 
     @property
     def providers(self) -> list[LLMProvider]:

@@ -1,4 +1,6 @@
-"""SQL Server access. One short-lived connection per call; endpoints are plain `def`, so FastAPI runs them in its thread pool."""
+"""SQL Server access. One short-lived connection per call; endpoints are plain `def`, so FastAPI runs them in its thread pool.
+Every connection goes to the current office's database (app.core.tenancy), and for casework or campaign requests runs
+as that purpose's database user, so the purpose wall holds in SQL Server itself (app.core.purpose)."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,6 +11,8 @@ from typing import Any
 import pyodbc
 
 from app.core.config import get_settings
+from app.core.purpose import USERS, current_purpose
+from app.core.tenancy import current_tenant
 
 
 class DatabaseUnavailable(Exception):
@@ -17,14 +21,27 @@ class DatabaseUnavailable(Exception):
 
 @contextmanager
 def connect() -> Iterator[pyodbc.Connection]:
+    database = current_tenant().db_name
     try:
-        conn = pyodbc.connect(get_settings().db_connection_string, timeout=5)
+        conn = pyodbc.connect(get_settings().connection_string(database), timeout=5)
     except pyodbc.Error as error:
         raise DatabaseUnavailable(str(error)) from error
+    cookie = None
     try:
+        purpose = current_purpose()
+        if purpose:
+            # The user name is one of two fixed names, never request data
+            row = conn.cursor().execute(
+                f"SET NOCOUNT ON; DECLARE @c VARBINARY(8000); EXECUTE AS USER = N'{USERS[purpose]}' "
+                'WITH COOKIE INTO @c; SELECT @c').fetchone()
+            cookie = row[0]
         yield conn
     finally:
-        conn.close()
+        try:
+            if cookie is not None:
+                conn.cursor().execute('REVERT WITH COOKIE = ?', cookie)
+        finally:
+            conn.close()
 
 
 def _value(v: Any) -> Any:
